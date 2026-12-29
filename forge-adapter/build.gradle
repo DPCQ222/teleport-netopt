@@ -1,0 +1,62 @@
+plugins {
+    id 'java-library'
+}
+
+group = 'com.teleportnetopt'
+version = '2.0.0-forge-adapter-prototype-v2.2.5'
+
+dependencies {
+    api 'com.teleportnetopt:teleport-netopt-core:2.0.0-core-prototype-v2.2.5'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+    options.compilerArgs += ['-Xlint:all', '-Werror']
+}
+
+// Design-phase guardrail: verify prototype contains ZERO production Mixins and ZERO vanilla/Netty coupling.
+tasks.register('verifyDesignPhaseBoundaries') {
+    group = 'verification'
+    description = 'Verifies forge-adapter prototype has zero Mixins, zero Minecraft/Forge/Netty imports, and stays decoupled.'
+    doLast {
+        def forbidden = [
+                'org.spongepowered',
+                'net.minecraft',
+                'net.minecraftforge',
+                'io.netty'
+        ]
+        def violations = []
+        fileTree('src').matching { include '**/*.java' }.each { File f ->
+            int lineNo = 0
+            f.eachLine('UTF-8') { line ->
+                lineNo++
+                def trimmed = line.trim()
+                if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) {
+                    return
+                }
+                forbidden.each { token ->
+                    if (trimmed.contains(token)) {
+                        violations.add("${f.name}:${lineNo}: forbidden design-phase reference '${token}' -> ${trimmed}")
+                    }
+                }
+            }
+        }
+        if (!violations.isEmpty()) {
+            throw new GradleException("Forge adapter design-phase boundary violated:\n" + violations.join('\n'))
+        }
+        logger.lifecycle('verifyDesignPhaseBoundaries: PASS (0 Mixin/Minecraft/Forge/Netty violations across forge-adapter/src/)')
+    }
+}
+
+tasks.register('forgeAdapterTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs all 36 Forge Adapter contract, lifecycle, thread-boundary, and fallback safety tests.'
+    dependsOn tasks.named('testClasses'), tasks.named('verifyDesignPhaseBoundaries')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.teleportnetopt.forge.ForgeAdapterTestRunner'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyDesignPhaseBoundaries'), tasks.named('forgeAdapterTest')
+}

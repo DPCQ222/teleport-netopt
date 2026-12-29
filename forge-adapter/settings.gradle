@@ -1,0 +1,3 @@
+rootProject.name = 'teleport-netopt-forge-adapter'
+
+includeBuild '../core'
