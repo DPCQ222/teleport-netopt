@@ -181,6 +181,8 @@ public final class ReferenceScheduler {
         private final Map<Long, Integer> keyToIndex = new HashMap<>();
         private long totalEstimatedBytes;
         private boolean orderDirty = true;
+        private boolean hasOrderedOnce = false;
+        private boolean lastSortByDistance = true;
         private int lastSortChunkX = Integer.MIN_VALUE;
         private int lastSortChunkZ = Integer.MIN_VALUE;
 
@@ -224,15 +226,23 @@ public final class ReferenceScheduler {
 
         public void ensureOrdered(int playerChunkX, int playerChunkZ,
                                   int p0Radius, int p1Radius, boolean sortByDistance) {
-            if (!sortByDistance) return;
-            if (!orderDirty && playerChunkX == lastSortChunkX && playerChunkZ == lastSortChunkZ) return;
-            items.sort((a, b) -> compareForTailBest(a, b, playerChunkX, playerChunkZ, p0Radius, p1Radius));
+            if (!orderDirty && hasOrderedOnce && sortByDistance == lastSortByDistance
+                    && (!sortByDistance || (playerChunkX == lastSortChunkX && playerChunkZ == lastSortChunkZ))) {
+                return;
+            }
+            if (sortByDistance) {
+                items.sort((a, b) -> compareForTailBest(a, b, playerChunkX, playerChunkZ, p0Radius, p1Radius));
+                lastSortChunkX = playerChunkX;
+                lastSortChunkZ = playerChunkZ;
+            } else {
+                items.sort((a, b) -> Long.compare(b.enqueueSeq, a.enqueueSeq));
+            }
             keyToIndex.clear();
             for (int i = 0, n = items.size(); i < n; i++) {
                 keyToIndex.put(items.get(i).key, i);
             }
-            lastSortChunkX = playerChunkX;
-            lastSortChunkZ = playerChunkZ;
+            lastSortByDistance = sortByDistance;
+            hasOrderedOnce = true;
             orderDirty = false;
         }
 
@@ -259,6 +269,7 @@ public final class ReferenceScheduler {
             keyToIndex.clear();
             totalEstimatedBytes = 0;
             orderDirty = false;
+            hasOrderedOnce = false;
             return dropped;
         }
 

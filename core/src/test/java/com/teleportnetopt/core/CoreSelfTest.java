@@ -22,6 +22,7 @@ public final class CoreSelfTest {
         CoreShutdownAndBoundaryTest.runAll();
         CoreTransactionSafetyTest.runAll();
         CoreMetricsSnapshotTest.runAll();
+        CoreQueueFifoTest.runAll();
     }
 
     private static void require(boolean cond, String msg) {

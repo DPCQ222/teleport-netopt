@@ -1,85 +1,143 @@
-# Teleport NetOpt v2.2.5 — Direct Core Fairness Stress Test Results (P3 — Fixed Waiting-Time Telemetry)
+# Teleport NetOpt v2.2.5 — Direct Core Fairness Stress & FIFO Fix Verification Report
 
-> **被测对象**：直接驱动纯 Java 17 Core [FairChunkScheduler.java](../../core/src/main/java/com/teleportnetopt/core/FairChunkScheduler.java)（**零修改生产源码、零修改 Core DRR 调度算法**）  
-> **测试源码**：[CoreFairnessStressTest.java](../../core/src/test/java/com/teleportnetopt/core/CoreFairnessStressTest.java)  
-> **执行环境**：`JDK 21.0.12.1 LTS`（`--release 17 -Xlint:all -Werror`），总耗时 **`4,523 ms`**，**9/9 场景组合 PASS**，`CoreSelfTest`、`DIFF-01..10` 与真实 Netty `4.1.82.Final` `NETTY-01..06` 全量回归 PASS。  
-> **边界声明**：本报告为纯 Java Core 独立压力测试结果，**不等同于真实 Forge 47.4.29 服务端网络测试**。
-
----
-
-## 1. 修复说明：两类等待时间指标严格分离与生命周期统计规则
-
-旧版 `WaitTracker.recordTick()` 只要玩家在某 Tick 获得 ≥1 个区块就将 `currentWait` 清零，导致在持续积压场景（如 `CF-S8` 峰值 5,082 块积压）中将真实排队延迟掩盖为 `maxWait = 0`。本次修复仅修改测试采集层（`ScenarioLatencyCollector` + `PlayerTelemetry`），**基于每个真实 `dispatchToken` 的入队与提交记录直接计算**，严格区分两类指标：
-
-### 1.1 指标定义
-1. **玩家级连续未获服务时间（`PlayerUnserved`）**：
-   - `playerMaxUnservedTicks`：玩家处于活跃可调度状态且队列非空时，连续收到 `0` 个区块的最大 Tick 数；
-   - `playerAvgUnservedRatio`：活跃积压 Tick 中未获服务的比例。
-2. **任务级真实排队等待时间（`TaskWait`，按 `dispatchToken` 精确追踪）**：
-   - **墙钟等待（`wall`）**：`commitTick - enqueueTick`；
-   - **活跃可调度等待（`active`）**：`commitActiveClock - enqueueActiveClock`（剔除 `NET_PAUSED` / 不可写冻结期）；
-   - 输出全体已提交任务的 **`avg` / `P95` / `P99` / `max`**；
-   - 输出每名玩家**最老未提交任务年龄**（`oldestPending`: 全程峰值 `peak` 与结束时刻 `end`，经由 `LinkedHashMap` O(1) 实时追踪）；
-   - 输出**跨玩家等待时间分布**（`perPlayerAvgTaskWait`: `min` / `P50` / `P95` / `max`）。
-
-### 1.2 特殊生命周期统计规则（暂停 / 不可写 / 断连 / 退出 / 满队）
-- **暂停（`NET_PAUSED`）与不可写（`CHANNEL_UNWRITABLE`）**：玩家 `activeClock` 冻结，但墙钟 `tick` 照常推进；因此 `wall` 如实反映客户端卡顿导致的总耗时，`active` 剥离客户端侧停滞以反映调度器自身排队延迟；同时暂停/不可写 Tick 不计入 `PlayerUnserved`。
-- **断连与退出（`onPlayerDisconnect`）**：该会话所有未提交的 `dispatchToken` 从待发集合移除并计入 `abortedOnDisconnectTasks`，**绝不伪造为已完成延迟样本**，且立即从在线玩家 `oldestPending` 中清除。
-- **同坐标覆写与满队拒收**：若同 `(cx, cz)` 被新任务覆写，旧 `dispatchToken` 移出并计入 `replacedTasks`；若队列满导致 `enqueueChunk` 返回 `-1`，计入 `enqueueRejected`，不进入等待集合。
+> **基线 Commit**：`833253963c9bf7419c46098337cb7757da9e10e8`（Branch: `feat/v2.2.5-core-hardening`）  
+> **被测对象**：直接驱动纯 Java 17 Core [FairChunkScheduler.java](../../core/src/main/java/com/teleportnetopt/core/FairChunkScheduler.java) 与 [PlayerChunkQueue.java](../../core/src/main/java/com/teleportnetopt/core/PlayerChunkQueue.java)  
+> **严格范围约束**：仅修复 `PlayerChunkQueue.ensureOrdered()` 在 `sortByDistance == false` 时的 LIFO 退化缺陷（并同步镜像到 [ReferenceScheduler.java](../../tnp-bench/drr-model/ReferenceScheduler.java) 保持差分一致）；**零修改 `src/` 下 1.2.5-p4 生产源码、零修改 DRR 预算/权重/Tier-2 策略、零放宽既有测试阈值、零启动生产 Mixin**。  
+> **执行环境**：`JDK 21.0.12.1 LTS`（`javac --release 17 -encoding UTF-8 -Xlint:all -Werror`，Java 17 字节码），`CoreFairnessStressTest` **10/10 场景 PASS（4,714 ms）**、`CoreQueueFifoTest` **7/7 PASS**、`CoreSelfTest` 全套 **30/30 PASS**、`DIFF-01..10` **10/10 PASS**、真实 Netty `4.1.82.Final` `NETTY-01..06` **6/6 PASS**。  
+> **边界声明**：本报告为纯 Java Core 独立压力测试结果，**不等同于真实 Forge 47.4.29 服务端网络测试**；本机未安装正式 JDK 17，正式 JDK 17 Gradle 构建仍诚实标注为 `NOT RUN / BLOCKED`。
 
 ---
 
-## 2. 修复前后指标对照表（核心缺陷暴露对比）
+## 1. 根因与 FIFO 语义修复摘要
 
-| 场景 | 修复前旧指标 (`maxWait`) | 修复后：`PlayerUnservedMax` | 修复后：真实 `TaskWait` (`avg / P95 / P99 / max`, wall) | 修复后：`OldestPending` (`peak / end`) | 暴露出的真实物理现象 |
-|---|---:|---:|---|---|---|
-| **CF-S1** (100人等到达率) | `0` | `0` | `0.00 / 0 / 0 / 0` | `0 / 0` | 无积压，两类指标一致 |
-| **CF-S2** (6档异构尺寸) | 轻=`1`, 320K=`2`, T1=`2`, T2=`7` | 轻=`1`, 320K=`2`, T1=`2`, T2=`7` | 轻=`0.14 / max 1`; 320K=`53.64 / max 570`; T1=`133.78 / max 625`; T2=`372.35 / max 874`；全员 `37.05 / 203 / 610 / 874` | 320K=`569`; T1=`624`; T2=`874` | **旧指标严重低估饱和队列延迟**：玩家每 2～7t 发 1 块，但单个排队任务在满队列下真实等待高达 `570～874 ticks` |
-| **CF-S3** (5种子动荡 3,000t) | `3～4` | `3～4` | `avg 3.52～8.76` / `P95 10～17` / `P99 14～30` / **`max 256～2,247`** | `peak 322～2,728` | **暴露距离排序长尾抢占**：均值/P95 很低（≤17t），但远距旧任务在持续近距新任务到达下被推迟至尾部长尾 |
-| **CF-S4/S6** (PAUSED+UNW) | `0` | `0` | H:`avg 0.37/max 58`; TH:`avg 0.96/max 250`; ALT:`wall avg 1.40/max 259` vs **`active avg 0.70/max 169`** | — | 成功剥离暂停与不可写冻结时间，精确区分墙钟与活跃等待 |
-| **CF-S5** (CPU 震荡) | `1` | `1` | `1.18 / 2 / 3 / 793` | `844 / 844` | P99 仅 3t，但单个远距旧块在持续补货下等待 793t |
-| **CF-S7** (2 T2 + 10 Norm) | Norm=`1`, T2=`15` | Norm=`1`, T2=`15` | Norm:`avg 0.46/max 8`; T2:`avg 17.77/max 1,041`; 全员 `0.55 / 2 / 3 / 1,041` | Norm=`7`; T2=`2,490` | 普通流真实任务延迟极低（max 8t），Tier-2 在 2 块轮换下单个远块最长待 1,041t |
-| **CF-S8** (5,000t 长积压恢复) | **`0`（严重误导！）** | `0` | **`45.34 / 370 / 886 / 1,112`**（分布 `45.30..45.38`） | **`1,111 / 0`** | **最典型掩盖案例**：旧指标报 `0`，真实单任务延迟高达 `P99 = 886 / max = 1,112 ticks`，且恢复期全部排空至 `end = 0` |
-| **CF-S9/S10** (100 重连) | 未统计 | — | `0.68 / 1 / 2 / 149`（`abortedOnDisc = 238`） | — | 断连未发任务单独记入 `abortedOnDisc`，不污染完成延迟 |
-| **CF-SCALE N=100** | `0` | `0` | `0.50 / 1 / 1 / 3` | **`1000 / 1000`** | **重大发现：暴露 `sortByDistance=false` 时的 LIFO 队底饥饿缺陷！（详见第 3 节）** |
-| **CF-SCALE N=500** | `8` | `8` | `6.58 / 9 / 10 / 19` | **`1000 / 1000`** | 同上（`sortByDistance=false`） |
-| **CF-SCALE N=1000** | `17` | `17` | `14.28 / 19 / 29 / 38` | **`1000 / 1000`** | 同上（`sortByDistance=false`） |
-| **CF-SCALE N=3000** | `53` | `53` | `46.14 / 66 / 105 / 114` | **`1000 / 1000`** | 同上（`sortByDistance=false`） |
-| **CF-SCALE N=5000** | `89` | `89` | `80.22 / 142 / 181 / 190`（分布 `75.3..84.4`） | **`1000 / 1000`** | 同上（`sortByDistance=false`） |
+### 1.1 修复前缺陷（Commit `8332539` 暴露）
+- `PlayerChunkQueue.enqueue()` 将新任务追加至 `ArrayList items` 尾部；`peekBest()` / `pollExactTail()` 从 `items` 尾部出队。
+- 当 `sortByDistance == true` 时，`ensureOrdered()` 按 `(priority DESC, distSq DESC, enqueueSeq DESC)` 排序，将最高优先级、最近距离、同距离最早入队的任务放到数组尾部。
+- 当 `sortByDistance == false` 时，旧实现 `ensureOrdered()` 直接 `return` 跳过排序，导致队列退化为纯 **LIFO（后进先出）**：在 `CF-SCALE` 持续入队压力下，Tick 0 入队的早期任务被永久压在数组头部，直到 1,000 Tick 结束仍未出队（`OldestPending = 1000 / 1000`）。
 
----
+### 1.2 修复方案（Core + Reference 同步）
+- 在 [PlayerChunkQueue.java](../../core/src/main/java/com/teleportnetopt/core/PlayerChunkQueue.java)（及镜像 [ReferenceScheduler.java](../../tnp-bench/drr-model/ReferenceScheduler.java)）中新增 `hasOrderedOnce` 与 `lastSortByDistance` 状态位：
+  - `sortByDistance == false` 时，在 `ensureOrdered()` 中按 `Long.compare(b.enqueueSeq, a.enqueueSeq)` 排序，使**最早入队的有效任务稳定位于数组尾部**（保持 `peekBest()` / `pollExactTail()` O(1) 尾部弹出），并全量重建 `keyToIndex` 索引映射。
+  - 切换 `sortByDistance` 模式（`false ↔ true`）或调用 `drainAllForClear()` 时强制重新排序并保持 `keyToIndex`、`totalEstimatedBytes`、`cancelByKey`、同坐标覆写、Forget 与 `pollExactTail` 100% 一致。
+  - `sortByDistance == true` 原有 `(P0 > P1 > P2, distSq ASC, enqueueSeq ASC)` 规则保持不变。
 
-## 3. 本次指标修复暴露出的两项真实工程发现（未擅自修改 Core 算法，如实呈报审查）
-
-1. **【发现 A — 实际缺陷】`sortByDistance == false` 时 `PlayerChunkQueue` 退化为 LIFO（栈序），导致队底最早任务永久滞留（`OldestPending = 1000 / 1000`）**：
-   - **根因定位**：`PlayerChunkQueue.enqueue()` 将新元素追加到 `ArrayList items` 尾部，`peekBest()` / `pollExactTail()` 从 `items` 尾部出队。当 `sortByDistance == true` 时，`ensureOrdered()` 按 `(priority DESC, distSq DESC, enqueueSeq DESC)` 排序将最优/最早任务放到尾部（同距离下为 FIFO）；但当 `sortByDistance == false` 时（如 `CF-SCALE` 配置），`ensureOrdered()` 直接 `return` 不排序，导致队列变为纯 **LIFO**：只要队列未完全排空，Tick 0 入队的第 0 号任务会在 `items[0]` 处一直等到模拟结束（`oldestPendingAge = 1,000 ticks`），且完全无法被 `JFI = 1.000000` 或 `PlayerUnservedMax = 0` 发现！
-   - **处置原则**：严格遵守本任务书禁止项（不擅自改动 Core 调度算法），完整记录该实测现象供人工审查；建议在后续独立修复单中为 `sortByDistance == false` 路径保持 FIFO 语义（例如在 `ensureOrdered()` 中按 `enqueueSeq DESC` 排序或单独维护 FIFO 弹出路径）。
-2. **【发现 B — 设计权衡】`sortByDistance == true` 且队列持续非空时的空间距离抢占长尾**：
-   - 在 `CF-S3`、`CF-S5`、`CF-S7` 中，尽管 95%～99% 的任务在 2～30 ticks 内送达（`P95 ≤ 17`, `P99 ≤ 30`），但少数远距区块在持续不断的新近距区块入队时会被反复抢占（`max = 256～2,247 ticks`）。这与 Minecraft 近处区块优先加载的既定策略一致，但也提示未来若希望限制极端远距块长尾，可在后续版本评估老化提升（Aging）机制。
+### 1.3 新增独立队列测试（`CoreQueueFifoTest.java` — 7/7 PASS）
+| 测试编号 | 验证目标 | 实测结果 |
+|---|---|---|
+| **FIFO-01** | `sortByDistance=false` 连续入队 A/B/C → 严格按 A/B/C 出队 | **PASS** |
+| **FIFO-02** | 中途插入新任务 C/D 后，原有旧任务 B 仍优先于 C/D 出队 | **PASS** |
+| **FIFO-03** | `cancelByKey`（Forget）取消队列中间任务后，剩余任务保持严格 FIFO `[1, 4, 5]` 且字节/索引一致 | **PASS** |
+| **FIFO-04** | 同坐标覆写退休旧 Token 1、更新字节计数、新 Token 4 按较新 `enqueueSeq` 排至 FIFO 队尾 | **PASS** |
+| **FIFO-05** | 10,000 次连续交错入队/出队，0 丢失且严格按 `1..10000` FIFO 顺序弹出 | **PASS** |
+| **FIFO-06** | 玩家位置移动及 `sortByDistance` 切换（`false -> true -> false`）不破坏顺序与索引一致性 | **PASS** |
+| **FIFO-07** | `sortByDistance=true` 回归验证：P0 > P1 > P2、近距优先、同距离 FIFO `[5, 4, 2, 3, 1]` | **PASS** |
 
 ---
 
-## 4. 完整实机执行日志（Verbatim Output）
+## 2. FIFO 修复前后 `CF-SCALE` 实测数据对照（`sortByDistance=false`, `cap=500`, `1,000 Ticks`）
 
+| 玩家规模 `N` | 修复前 (`8332539` LIFO)<br>`OldestPend [peak / end]` | 修复后 (FIFO)<br>`OldestPend [peak / end]` | 修复前 (`8332539` LIFO)<br>`TaskWait [avg / P95 / P99 / max]` | 修复后 (FIFO)<br>`TaskWait [avg / P95 / P99 / max]` | 修复后 `Tick-0` 残留数 | 修复后最老/最差已提交任务明细<br>`[tok, enq -> commit, wait]` | 修复后结束时最老未提交任务<br>`[tok, enq, age]` | 吞吐公平性 (`JFI(B)` / `CV` / `PlayerUnservedMax`) |
+|---:|---:|---:|---|---|---:|---|---|---|
+| **100** | `1000 / 1000` ❌ | **`3 / 0`** ✅ | `0.50 / 1 / 1 / 3` | `1.50 / 2 / 2 / 4` | **`0`** | `tok=4, T0 -> T4, wait=4` | `tok=100001, T1000, age=0` | `1.000000` / `0.00000` / `0` |
+| **500** | `1000 / 1000` ❌ | **`23 / 13`** ✅ | `6.58 / 9 / 10 / 19` | `11.55 / 14 / 15 / 24` | **`0`** | `tok=1604, T0 -> T24, wait=24` | `tok=99202, T987, age=13` | `0.999996` / `0.00201` / `8` |
+| **1000** | `1000 / 1000` ❌ | **`47 / 28`** ✅ | `14.28 / 19 / 29 / 38` | `24.14 / 29 / 39 / 48` | **`0`** | `tok=3604, T0 -> T48, wait=48` | `tok=98402, T972, age=28` | `0.999984` / `0.00403` / `17` |
+| **3000** | `1000 / 1000` ❌ | **`143 / 74`** ✅ | `46.14 / 66 / 105 / 114` | `75.05 / 96 / 135 / 144` | **`0`** | `tok=11604, T0 -> T144, wait=144` | `tok=96002, T926, age=74` | `0.999765` / `0.01533` / `53` |
+| **5000** | `1000 / 1000` ❌ | **`239 / 148`** ✅ | `80.22 / 142 / 181 / 190` | `126.40 / 192 / 231 / 240` | **`0`** | `tok=19604, T0 -> T240, wait=240` | `tok=92002, T852, age=148` | `0.999566` / `0.02083` / `89` |
+
+### 关键数学与工程结论
+1. **队底饥饿彻底消除**：所有 5 个规模下，`OldestPending` 从无界线性增长的 `1000 / 1000` 骤降至与 `N` 严格成正比的有界值（`3 / 23 / 47 / 143 / 239`），且全部 `4 * N` 个 Tick-0 初始任务在 Tick 1,000 前 100% 完成提交（`tick0Left = 0`），全部通过新增的 `CF-SCALE` 任务级防饥饿硬断言（`Bound <= max(25, ceil(5*N/100) + 40)`）。
+2. **为何修复后 `TaskWait avg` 数值略升（完全符合排队论直觉）**：修复前处于 LIFO 退化态，最早入队的队底任务永远无法提交，因此被排除在已提交样本 `TaskWait` 之外，只有刚入队就被立刻弹出的新任务计入 `TaskWait`，制造了“平均等待极低”的假象；修复为严格 FIFO 后，全部任务按先来先服务顺序排空，最差任务等待精确呈现 `4 -> 24 -> 48 -> 144 -> 240` 的线性扩展，吞吐公平性（`JFI(B)`、`CV`、`PlayerUnservedMax`）保持 100% 不变。
+3. **与 `sortByDistance == true` 场景的区分（诚实说明）**：在 `CF-S3`、`CF-S5`、`CF-S7` 等开启距离优先的场景下，远距 `P2` 块仍会因新近距 `P0/P1` 块到达而产生合法的空间优先级抢占长尾（如 `CF-S5` `peakOldestPend=844`），这属于 `sortByDistance=true` 的既定优先级语义（已由 `FIFO-07` 确认），与 `sortByDistance=false` 下的 LIFO 缺陷本质不同。
+
+---
+
+## 3. Token 六类终态完备统计与零污染核对（Section 5）
+
+`ScenarioLatencyCollector` 已升级为每 Tick 结束后与 Core 队列（`p.queue.size()` / `snapshotTokenOrderBestFirst()`）及 `AsyncDispatchTracker.stateOf(tok)` 精确对账，严格区分全部 6 类终态并执行 `verifyTerminalReconciliation()` 硬断言：
+
+$$\text{totalEnqueuedAccepted} = \text{committed} + \text{cancelledForget} + \text{staleGeneration} + \text{replaced} + \text{abortedOnDisconnect} + \text{otherDropped} + \text{pendingRemaining}$$
+
+同时断言：
+1. `allCommittedWallWaits.size() == totalCommitted` 且 `allCommittedActiveWaits.size() == totalCommitted`；
+2. 任何进入非提交终态（`Forget` / `staleGen` / `replaced` / `disconnect` / `otherDrop`）的 Token **绝不残留在 `globalPending` 中，也绝不进入 `TaskWait` 延迟样本**；
+3. 队列满拒收（`rej(full)`）与过期代号拒收（`rej(staleGen)`）在入队入口即被拒绝，单独计数而不污染待发集合。
+
+### 新增专项场景 `CF-S11` 实测六类终态全覆盖对账
+- `totalEnqueuedAccepted = 17,029`
+- 终态拆分：`committed = 15,031` + `forget = 80` + `staleGen = 178` + `replaced = 1,580` + `disconnect = 60` + `otherDrop = 8` + `pending = 92` = **`17,029`（精确守恒，误差 0）**
+- 入口拒收：`rej(full) = 543`，`rej(staleGen) = 96`
+- 零污染校验：全部 `1,906` 个非提交终态 Token 中，进入 `committedTokenIds` 数量为 **`0`**，残留在 `globalPending` 数量为 **`0`**。
+
+---
+
+## 4. 编译命令与环境信息
+
+- **JVM / 编译器**：`Java(TM) SE Runtime Environment 21.0.12.1+1-LTS-4`（`C:\Program Files\Java\jdk-21.0.12.1\bin\javac.exe` / `java.exe`）
+- **目标字节码与严格告警**：`--release 17 -encoding UTF-8 -Xlint:all -Werror`（0 warnings）
+- **执行命令**：
+  1. Core 独立构建 + 零禁止依赖校验 + `CoreSelfTest`（含 `FIFO-01..07`）+ `DIFF-01..10`：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File core\scripts\build-core.ps1
+     ```
+  2. Core 直接公平性压力测试（`CF-S1..S11` + `CF-SCALE`）：
+     ```powershell
+     & 'C:\Program Files\Java\jdk-21.0.12.1\bin\javac.exe' --release 17 -encoding UTF-8 -Xlint:all -Werror -cp "core\build\libs\teleport-netopt-core-2.0.0-core-prototype-v2.2.5.jar;core\build\classes\java\test" -d core\build\classes\java\test core\src\test\java\com\teleportnetopt\core\CoreFairnessStressTest.java
+     & 'C:\Program Files\Java\jdk-21.0.12.1\bin\java.exe' -cp "core\build\libs\teleport-netopt-core-2.0.0-core-prototype-v2.2.5.jar;core\build\classes\java\test" com.teleportnetopt.core.CoreFairnessStressTest
+     ```
+  3. 真实 Netty `4.1.82.Final` `EmbeddedChannel` 集成测试（`NETTY-01..06`）：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File netty-adapter\scripts\run-netty-tests.ps1
+     ```
+
+---
+
+## 5. 完整实机执行日志（Verbatim Output）
+
+### 5.1 `CoreQueueFifoTest` (`FIFO-01 .. FIFO-07`) + `DIFF-01 .. DIFF-10`
 ```text
-=== Teleport NetOpt v2.2.5 P3 CoreFairnessStressTest (Fixed Per-Task & Unserved Telemetry) ===
+[1/5] Checking zero forbidden dependencies in core/src/ ...
+[PASS] verifyZeroForbiddenDependencies: 0 violations across 12 Java files.
+[2/5] Compiling core/src/main/java with --release 17 -Xlint:all -Werror ...
+[PASS] Compiled 6 main source files (0 warnings, Java 17 bytecode).
+[3/5] Packaging teleport-netopt-core-2.0.0-core-prototype-v2.2.5.jar (47421 bytes).
+
+=== Core PlayerChunkQueue FIFO Semantics Suite (FIFO-01 .. FIFO-07) ===
+[PASS] FIFO-01: sortByDistance=false dequeued A -> B -> C strictly in FIFO order
+[PASS] FIFO-02: Mid-way inserts (C, D) preserved older task B priority cleanly
+[PASS] FIFO-03: Middle cancelByKey (Forget) preserved exact FIFO [1, 4, 5] & byte/index integrity
+[PASS] FIFO-04: Same-coordinate overwrite retired old token 1, updated bytes, and placed new token 4 at FIFO back
+[PASS] FIFO-05: 10,000 interleaved enqueue/poll ops completed with 0 loss and exact 1..10000 FIFO order
+[PASS] FIFO-06: Player position moves & sortByDistance toggles (false->true->false) preserved order & index integrity
+[PASS] FIFO-07: sortByDistance=true preserved P0>P1>P2, distSq ASC, and equal-distance FIFO [5,4,2,3,1]
+CORE QUEUE FIFO SUITE: ALL 7 TESTS PASSED.
+
+=== Teleport NetOpt v2.2.4 Core vs Reference Tick-by-Tick Differential Suite (DIFF-01..DIFF-10) ===
+[PASS] DIFF-01 .. DIFF-10: ALL 10 CORE-VS-REFERENCE DIFFERENTIAL TESTS PASSED (incl. DIFF-06 5,000-player sortByDistance=false 100% tick-by-tick identical).
+```
+
+### 5.2 `CoreFairnessStressTest` (`CF-S1 .. CF-S11` + `CF-SCALE`)
+```text
+=== Teleport NetOpt v2.2.5 P3 CoreFairnessStressTest (FIFO + Per-Task Telemetry + Terminal Accounting) ===
 
 --- CF-S1: Equal Arrival Rate (100 Players, 1,000 Ticks, 40 KiB) ---
   Throughput : JFI(B)=0.999998 JFI(C)=0.999998 CV=0.00141 | bytes[13320..13360 gap=40KiB] chunks[333..334] starved=0
   PlayerGap  : maxUnservedStreak=0 ticks | avgUnservedRatio=0.0000
   TaskWait   : n=33333 | wall[avg=0.00 p95=0 p99=0 max=0] | active[avg=0.00 p95=0 p99=0 max=0] | oldestPending[peak=0 end=0]
+  OldestMeta : worstCommitted[tok=1 enq=T1 commit=T1 wait=0] | peakOldestPend[tok=0 enq=T-1 age=0] | endOldestPend[tok=0 enq=T-1 age=0]
   WaitDist   : perPlayerAvgTaskWait[min=0.00 p50=0.00 p95=0.00 max=0.00]
+  Terminals  : enq=33333 | committed=33333 forget=0 staleGen=0 replaced=0 disconnect=0 otherDrop=0 pending=0 | rej(full=0 staleGen=0)
   Backlog    : T250=0 -> T500=0 -> T750=0 -> T1000=0
 [PASS] CF-S1
 
 --- CF-S2: Heterogeneous Packet Sizes (6 Classes, 1,000 Ticks) ---
-  C_8K       (   8KiB): bytes=  8,000KiB c=1000 | unservedMax= 1 | taskWait[avg=  0.14 max=  1] | oldestPending[peak=  0 end=  0] | endQ=  0
-  C_40K      (  40KiB): bytes= 40,000KiB c=1000 | unservedMax= 1 | taskWait[avg=  0.14 max=  1] | oldestPending[peak=  0 end=  0] | endQ=  0
-  C_160K     ( 160KiB): bytes=160,000KiB c=1000 | unservedMax= 1 | taskWait[avg=  0.14 max=  1] | oldestPending[peak=  0 end=  0] | endQ=  0
-  C_320K     ( 320KiB): bytes=255,680KiB c= 799 | unservedMax= 2 | taskWait[avg= 53.64 max=570] | oldestPending[peak=569 end=569] | endQ=127
-  C_500K_T1  ( 500KiB): bytes=256,000KiB c= 512 | unservedMax= 2 | taskWait[avg=133.78 max=625] | oldestPending[peak=624 end=624] | endQ=127
-  C_1800K_T2 (1800KiB): bytes=257,400KiB c= 143 | unservedMax= 7 | taskWait[avg=372.35 max=874] | oldestPending[peak=874 end=874] | endQ=128
-  GlobalTaskWait: n=4454 | wall[avg=37.05 p95=203 p99=610 max=874] | enqueueRejected=1164
+  C_8K       (   8KiB): bytes=  8,000KiB c=1000 | unservedMax= 1 | taskWait[avg=  0.14 max=  1] | oldestPending[peak=  0 end=  0 tok=0 enq=T-1] | endQ=  0
+  C_40K      (  40KiB): bytes= 40,000KiB c=1000 | unservedMax= 1 | taskWait[avg=  0.14 max=  1] | oldestPending[peak=  0 end=  0 tok=0 enq=T-1] | endQ=  0
+  C_160K     ( 160KiB): bytes=160,000KiB c=1000 | unservedMax= 1 | taskWait[avg=  0.14 max=  1] | oldestPending[peak=  0 end=  0 tok=0 enq=T-1] | endQ=  0
+  C_320K     ( 320KiB): bytes=255,680KiB c= 799 | unservedMax= 2 | taskWait[avg= 53.64 max=570] | oldestPending[peak=569 end=569 tok=2584 enq=T431] | endQ=127
+  C_500K_T1  ( 500KiB): bytes=256,000KiB c= 512 | unservedMax= 2 | taskWait[avg=133.78 max=625] | oldestPending[peak=624 end=624 tok=2255 enq=T376] | endQ=127
+  C_1800K_T2 (1800KiB): bytes=257,400KiB c= 143 | unservedMax= 7 | taskWait[avg=372.35 max=874] | oldestPending[peak=874 end=874 tok=756 enq=T126] | endQ=128
+  GlobalTaskWait: n=4454 | wall[avg=37.05 p95=203 p99=610 max=874] | worst[tok=750 enq=T125 commit=T999]
+  Terminals     : enq=4836 | committed=4454 forget=0 staleGen=0 replaced=0 disconnect=0 otherDrop=0 pending=382 | rej(full=1164 staleGen=0)
   Saturated 3-tier (320K/500K/1800K): JFI(B)=0.999992 CV=0.00291 gap=1720KiB unservedMax=7 taskWaitMax=874 starved=0
 [PASS] CF-S2
 
@@ -102,6 +160,7 @@
   Throughput : JFI(B)=1.000000 JFI(C)=1.000000 CV=0.00032 | bytes[61880..61920 gap=40KiB] chunks[1547..1548] starved=0
   PlayerGap  : maxUnservedStreak=1 ticks | avgUnservedRatio=0.0015
   TaskWait   : n=30949 | wall[avg=1.18 p95=2 p99=3 max=793] | active[avg=1.18 p95=2 p99=3 max=793] | oldestPending[peak=844 end=844]
+  OldestMeta : worstCommitted[tok=4839 enq=T156 commit=T949 wait=793] | peakOldestPend[tok=4825 enq=T156 age=844] | endOldestPend[tok=4825 enq=T156 age=844]
   WaitDist   : perPlayerAvgTaskWait[min=1.00 p50=1.20 p95=1.40 max=1.50]
 [PASS] CF-S5
 
@@ -116,21 +175,32 @@
   Throughput : JFI(B)=1.000000 JFI(C)=1.000000 CV=0.00004 | bytes[512280..512320 gap=40KiB] chunks[12807..12808] starved=0
   PlayerGap  : maxUnservedStreak=0 ticks | avgUnservedRatio=0.0000
   TaskWait   : n=128074 | wall[avg=45.34 p95=370 p99=886 max=1112] | active[avg=45.34 p95=370 p99=886 max=1112] | oldestPending[peak=1111 end=0]
+  OldestMeta : worstCommitted[tok=8464 enq=T170 commit=T1282 wait=1112] | peakOldestPend[tok=8464 enq=T170 age=1111] | endOldestPend[tok=0 enq=T-1 age=0]
   WaitDist   : perPlayerAvgTaskWait[min=45.30 p50=45.33 p95=45.38 max=45.38]
+  Terminals  : enq=128074 | committed=128074 forget=0 staleGen=0 replaced=0 disconnect=0 otherDrop=0 pending=0 | rej(full=6926 staleGen=0)
 [PASS] CF-S8
 
 --- CF-S9/S10: Disconnect/Reconnect & Multi-Session Interleaving (20 Players, 1,000 Ticks) ---
   reconnects=100 abortedOnDisc=238 stalePosted=100 activeFails=0 | UUID-20: JFI(B)=1.000000 CV=0.00060 bytes[75880..76040KiB] starved=0
-  TaskWait   : n=37982 wall[avg=0.68 p95=1 p99=2 max=149]
+  TaskWait   : n=37982 wall[avg=0.68 p95=1 p99=2 max=149] | Terminals: enq=38262 | committed=37982 forget=0 staleGen=0 replaced=0 disconnect=238 otherDrop=0 pending=42 | rej(full=0 staleGen=0)
 [PASS] CF-S9/S10
 
---- CF-SCALE: Direct Core Scale Sweep (N = 100, 500, 1000, 3000, 5000 | cap=500, 1,000 Ticks) ---
-  N= 100 ( 106 ms) | JFI(B)=1.000000 CV=0.00000 gap=0KiB | PlayerUnservedMax= 0 | TaskWait[avg=  0.50 p95=  1 p99=  1 max=  3] | OldestPend[peak=1000 end=1000] | Dist[0.5..0.5] starved=0
-  N= 500 ( 280 ms) | JFI(B)=0.999996 CV=0.00201 gap=40KiB | PlayerUnservedMax= 8 | TaskWait[avg=  6.58 p95=  9 p99= 10 max= 19] | OldestPend[peak=1000 end=1000] | Dist[6.5..6.6] starved=0
-  N=1000 ( 380 ms) | JFI(B)=0.999984 CV=0.00403 gap=40KiB | PlayerUnservedMax=17 | TaskWait[avg= 14.28 p95= 19 p99= 29 max= 38] | OldestPend[peak=1000 end=1000] | Dist[14.1..14.4] starved=0
-  N=3000 ( 825 ms) | JFI(B)=0.999765 CV=0.01533 gap=40KiB | PlayerUnservedMax=53 | TaskWait[avg= 46.14 p95= 66 p99=105 max=114] | OldestPend[peak=1000 end=1000] | Dist[45.0..47.3] starved=0
-  N=5000 (1477 ms) | JFI(B)=0.999566 CV=0.02083 gap=40KiB | PlayerUnservedMax=89 | TaskWait[avg= 80.22 p95=142 p99=181 max=190] | OldestPend[peak=1000 end=1000] | Dist[75.3..84.4] starved=0
+--- CF-S11: Full Token Terminal Lifecycle Accounting (Forget / StaleGen / Replace / Disconnect / IsolationDrop) ---
+  Terminals  : enq=17029 | committed=15031 forget=80 staleGen=178 replaced=1580 disconnect=60 otherDrop=8 pending=92 | rej(full=543 staleGen=96)
+[PASS] CF-S11
+
+--- CF-SCALE: Direct Core Scale Sweep (N = 100, 500, 1000, 3000, 5000 | sortByDistance=false, cap=500, 1,000 Ticks) ---
+  N= 100 ( 164 ms) | JFI(B)=1.000000 CV=0.00000 gap=0KiB | PlayerUnservedMax= 0 | TaskWait[avg=  1.50 p95=  2 p99=  2 max=  4] | OldestPend[peak=  3 end=  0] | tick0Left=0 | starved=0
+    -> WorstCommitted[tok=4 enq=T0 commit=T4 wait=4] | PeakOldestPend[tok=4 enq=T0 age=3] | EndOldestPend[tok=100001 enq=T1000 age=0] | Bound<=45
+  N= 500 ( 339 ms) | JFI(B)=0.999996 CV=0.00201 gap=40KiB | PlayerUnservedMax= 8 | TaskWait[avg= 11.55 p95= 14 p99= 15 max= 24] | OldestPend[peak= 23 end= 13] | tick0Left=0 | starved=0
+    -> WorstCommitted[tok=1604 enq=T0 commit=T24 wait=24] | PeakOldestPend[tok=1604 enq=T0 age=23] | EndOldestPend[tok=99202 enq=T987 age=13] | Bound<=65
+  N=1000 ( 486 ms) | JFI(B)=0.999984 CV=0.00403 gap=40KiB | PlayerUnservedMax=17 | TaskWait[avg= 24.14 p95= 29 p99= 39 max= 48] | OldestPend[peak= 47 end= 28] | tick0Left=0 | starved=0
+    -> WorstCommitted[tok=3604 enq=T0 commit=T48 wait=48] | PeakOldestPend[tok=3604 enq=T0 age=47] | EndOldestPend[tok=98402 enq=T972 age=28] | Bound<=90
+  N=3000 ( 875 ms) | JFI(B)=0.999765 CV=0.01533 gap=40KiB | PlayerUnservedMax=53 | TaskWait[avg= 75.05 p95= 96 p99=135 max=144] | OldestPend[peak=143 end= 74] | tick0Left=0 | starved=0
+    -> WorstCommitted[tok=11604 enq=T0 commit=T144 wait=144] | PeakOldestPend[tok=11604 enq=T0 age=143] | EndOldestPend[tok=96002 enq=T926 age=74] | Bound<=190
+  N=5000 (1391 ms) | JFI(B)=0.999566 CV=0.02083 gap=40KiB | PlayerUnservedMax=89 | TaskWait[avg=126.40 p95=192 p99=231 max=240] | OldestPend[peak=239 end=148] | tick0Left=0 | starved=0
+    -> WorstCommitted[tok=19604 enq=T0 commit=T240 wait=240] | PeakOldestPend[tok=19604 enq=T0 age=239] | EndOldestPend[tok=92002 enq=T852 age=148] | Bound<=290
 [PASS] CF-SCALE
 
-CORE FAIRNESS STRESS SUITE: ALL 9 SCENARIOS PASSED in 4523 ms.
+CORE FAIRNESS STRESS SUITE: ALL 10 SCENARIOS PASSED in 4714 ms.
 ```
