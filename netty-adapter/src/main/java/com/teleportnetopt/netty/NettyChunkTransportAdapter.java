@@ -9,6 +9,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 
+import java.nio.channels.ClosedChannelException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -92,6 +93,18 @@ public final class NettyChunkTransportAdapter implements FairChunkScheduler.Disp
 
         try {
             ChannelFuture future = flushOnWrite ? ch.writeAndFlush(buf) : ch.write(buf);
+            // If Netty failed the write synchronously inside the pipeline (e.g. outbound handler threw or channel closed),
+            // do NOT report ACCEPTED and do NOT attach an async failure listener — let Core roll back the reservation cleanly.
+            if (future.isDone() && !future.isSuccess()) {
+                if (buf.refCnt() > 0) {
+                    buf.release();
+                }
+                Throwable cause = future.cause();
+                if (cause instanceof ClosedChannelException) {
+                    return FairChunkScheduler.DispatchOutcome.CHANNEL_CLOSED;
+                }
+                return FairChunkScheduler.DispatchOutcome.SYNC_WRITE_EXCEPTION;
+            }
             final PlayerSessionKey sessionKey = player.sessionKey;
             final long token = task.dispatchToken;
             future.addListener((ChannelFuture f) -> {

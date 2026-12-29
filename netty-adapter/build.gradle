@@ -6,10 +6,13 @@ group = 'com.teleportnetopt'
 version = '2.0.0-netty-adapter-v2.2.5'
 
 repositories {
+    maven { url = 'https://maven.aliyun.com/repository/public' }
+    maven { url = 'https://libraries.minecraft.net/' }
     mavenCentral()
 }
 
 dependencies {
+    api 'com.teleportnetopt:teleport-netopt-core:2.0.0-core-prototype-v2.2.5'
     implementation 'io.netty:netty-transport:4.1.82.Final'
     implementation 'io.netty:netty-buffer:4.1.82.Final'
     implementation 'io.netty:netty-common:4.1.82.Final'
@@ -21,4 +24,44 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release = 17
     options.compilerArgs += ['-Xlint:all', '-Werror']
+}
+
+tasks.register('verifyNoMinecraftOrForgeDependencies') {
+    group = 'verification'
+    description = 'Fails the build if netty-adapter/src/ references net.minecraft, net.minecraftforge, or org.spongepowered.'
+    doLast {
+        def forbidden = ['net.minecraft', 'net.minecraftforge', 'org.spongepowered']
+        def violations = []
+        fileTree('src').matching { include '**/*.java' }.each { File f ->
+            int lineNo = 0
+            f.eachLine('UTF-8') { line ->
+                lineNo++
+                def trimmed = line.trim()
+                if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) {
+                    return
+                }
+                forbidden.each { token ->
+                    if (trimmed.contains(token)) {
+                        violations.add("${f.name}:${lineNo}: forbidden reference '${token}' -> ${trimmed}")
+                    }
+                }
+            }
+        }
+        if (!violations.isEmpty()) {
+            throw new GradleException("Netty Adapter isolation violated:\n" + violations.join('\n'))
+        }
+        logger.lifecycle('verifyNoMinecraftOrForgeDependencies: PASS (0 forbidden references across netty-adapter/src/)')
+    }
+}
+
+tasks.register('nettyTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs real Netty 4.1.82.Final EmbeddedChannel integration tests (NETTY-01..NETTY-16).'
+    dependsOn tasks.named('testClasses'), tasks.named('verifyNoMinecraftOrForgeDependencies')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.teleportnetopt.netty.NettyEmbeddedChannelIntegrationTest'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyNoMinecraftOrForgeDependencies'), tasks.named('nettyTest')
 }
