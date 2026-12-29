@@ -708,6 +708,7 @@ public final class ReferenceScheduler {
         if (checker != null) {
             checker.checkTickEnd(tickNumber, allPlayers, ledger, debtBefore, globalByteDebt, tracker);
         }
+        tracker.publishMetricsSnapshot();
 
         Map<String, String> textSnaps = new LinkedHashMap<>();
         TickStateComparator.TickSnapshot diffSnap = null;

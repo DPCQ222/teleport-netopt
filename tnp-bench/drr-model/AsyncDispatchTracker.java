@@ -10,27 +10,22 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Single-thread state-ownership async dispatch tracker with bounded diagnostic history.
+ * Single-thread state-ownership async dispatch tracker (v2.2.4) aligned 1-to-1 with core.AsyncDispatchTracker.
  *
  * Fixes:
- * - P0-01 (Concurrency & Ownership):
- *     * Simulated Netty EventLoop threads ONLY enqueue immutable AsyncEvent objects into a lock-free
- *       ConcurrentLinkedQueue (postFutureSuccess / postFutureFailure). They NEVER touch mutable Maps
- *       or PlayerState fields directly.
- *     * The server main thread exclusively owns all mutable maps (queuedRecords, inFlightRecords,
- *       activeSessions, recentHistory) and processes async events via drainAsyncEvents().
- *     * assertMainThread() rejects accidental cross-thread direct mutations.
- * - P0-02 (2-Phase Reservation): Supports QUEUED -> RESERVED -> IN_FLIGHT and RESERVED -> QUEUED rollback.
- * - P1 (Session Identity): Keyed strictly by PlayerSessionKey = (UUID, connectionEpoch), never playerName.
- * - P1 (Bounded Memory):
- *     * Active maps contain ONLY live queued/reserved and live IN_FLIGHT tokens (IN_FLIGHT never evicted).
- *     * Terminal tokens move into a bounded FIFO diagnostic ring (historyCapacity) and never grow unbounded.
- *     * Late/duplicate callbacks remain 100% idempotent even after history eviction because tokens are
- *       never reused and inFlightRecords is the sole authority for active async completions.
+ * - P0-01 (v2.2.3): Single-thread state ownership + lock-free ConcurrentLinkedQueue inbox + assertMainThread().
+ * - P1-01 (v2.2.4): Linearizable lock-free shutdown protocol via 64-bit packed AtomicLong lifecycleState
+ *   (STOP_BIT | activeProducerCount) + quiescence wait before final drain -> guaranteed pendingInboxSize == 0
+ *   and zero lost pre-stop accepted events.
+ * - P1-03 (v2.2.4): Strict read-thread boundaries on ALL non-atomic mutable getters; cross-thread monitoring
+ *   exclusively reads immutable TrackerMetricsSnapshot via snapshotMetrics().
  */
 public final class AsyncDispatchTracker {
 
     public static final int DEFAULT_HISTORY_CAPACITY = 16_384;
+
+    private static final long STOP_BIT = Long.MIN_VALUE;
+    private static final long ACTIVE_PRODUCER_MASK = Long.MAX_VALUE;
 
     public enum TaskState {
         QUEUED,
@@ -80,15 +75,40 @@ public final class AsyncDispatchTracker {
             TaskState terminalState
     ) {}
 
+    public record TrackerMetricsSnapshot(
+            boolean serverStopped,
+            int queuedRecordCount,
+            int inFlightCount,
+            int historySize,
+            int historyCapacity,
+            long totalRegistered,
+            long totalCommittedInFlight,
+            long asyncSuccessCount,
+            long asyncFailureCount,
+            long lateOrDuplicateCallbackIgnoredCount,
+            long disconnectRaceSettledCount,
+            long shutdownSettledCount,
+            long forgetWhileInFlightCount,
+            long historyEvictedCount,
+            long acceptedEventsBeforeStop,
+            long droppedEventsAfterStop,
+            int pendingInboxSize
+    ) {}
+
     private final Thread mainThread;
     private final int historyCapacity;
 
-    // Cross-thread lock-free inbox: Netty EventLoop producers -> Server Main Thread single consumer
+    // Cross-thread lock-free shutdown & inbox primitives
+    private final AtomicLong lifecycleState = new AtomicLong(0L);
+    private final Object shutdownWaitMonitor = new Object();
     private final ConcurrentLinkedQueue<AsyncEvent> eventInbox = new ConcurrentLinkedQueue<>();
-    private volatile boolean serverStopped;
+    private final AtomicLong acceptedEventsBeforeStop = new AtomicLong();
     private final AtomicLong droppedEventsAfterStop = new AtomicLong();
 
-    // Main-thread exclusively owned state (zero lock contention on tick hot path)
+    // Test-only deterministic race-injection hook (null in normal execution)
+    private volatile Runnable postGateBeforeOfferHook;
+
+    // Main-thread exclusively owned mutable state
     private final Map<PlayerSessionKey, ReferenceScheduler.PlayerState> activeSessions = new HashMap<>();
     private final Map<Long, TokenRecord> queuedRecords = new HashMap<>();
     private final Map<Long, TokenRecord> inFlightRecords = new HashMap<>();
@@ -96,7 +116,7 @@ public final class AsyncDispatchTracker {
     private final Deque<CompletedEntry> historyRing;
     private final Map<Long, TaskState> historyLookup;
 
-    // Monotonic cumulative counters (O(1) memory, never require retaining old TokenRecords)
+    // Main-thread exclusively owned counters (all getters enforce assertMainThread)
     private long totalRegistered;
     private long totalCommittedInFlight;
     private long asyncSuccessCount;
@@ -106,6 +126,8 @@ public final class AsyncDispatchTracker {
     private long shutdownSettledCount;
     private long forgetWhileInFlightCount;
     private long historyEvictedCount;
+
+    private volatile TrackerMetricsSnapshot publishedSnapshot;
 
     public AsyncDispatchTracker() {
         this(Thread.currentThread(), DEFAULT_HISTORY_CAPACITY);
@@ -119,6 +141,7 @@ public final class AsyncDispatchTracker {
         this.historyCapacity = historyCapacity;
         this.historyRing = new ArrayDeque<>(Math.min(historyCapacity, 1024));
         this.historyLookup = new HashMap<>(Math.min(historyCapacity, 1024));
+        this.publishedSnapshot = buildSnapshot();
     }
 
     private void assertMainThread() {
@@ -129,54 +152,118 @@ public final class AsyncDispatchTracker {
         }
     }
 
-    // ==================== Cross-Thread EventLoop Entrypoints (Thread-Safe, Lock-Free) ====================
+    public void setPostGateBeforeOfferHookForTest(Runnable hook) {
+        assertMainThread();
+        this.postGateBeforeOfferHook = hook;
+    }
 
-    /**
-     * Thread-safe entrypoint callable from any Netty EventLoop / worker thread.
-     * Posts a ChannelFuture success event to the main-thread inbox; never mutates player/tracker maps directly.
-     *
-     * @return true if accepted into inbox; false if rejected because server is already stopped.
-     */
+    // ==================== Cross-Thread Producer Entrypoints (Lock-Free Hot Path) ====================
+
     public boolean postFutureSuccess(PlayerSessionKey sessionKey, long dispatchToken) {
-        if (serverStopped) {
-            droppedEventsAfterStop.incrementAndGet();
-            return false;
-        }
-        eventInbox.offer(new AsyncEvent(AsyncEventKind.FUTURE_SUCCEEDED, sessionKey, dispatchToken, null));
-        return true;
+        return postEvent(new AsyncEvent(AsyncEventKind.FUTURE_SUCCEEDED, sessionKey, dispatchToken, null));
     }
 
-    /**
-     * Thread-safe entrypoint callable from any Netty EventLoop / worker thread.
-     * Posts a ChannelFuture failure event to the main-thread inbox; never mutates player/tracker maps directly.
-     *
-     * @return true if accepted into inbox; false if rejected because server is already stopped.
-     */
     public boolean postFutureFailure(PlayerSessionKey sessionKey, long dispatchToken, String cause) {
-        if (serverStopped) {
-            droppedEventsAfterStop.incrementAndGet();
-            return false;
-        }
-        eventInbox.offer(new AsyncEvent(AsyncEventKind.FUTURE_FAILED, sessionKey, dispatchToken, cause));
-        return true;
+        return postEvent(new AsyncEvent(AsyncEventKind.FUTURE_FAILED, sessionKey, dispatchToken, cause));
     }
+
+    private boolean postEvent(AsyncEvent ev) {
+        while (true) {
+            long s = lifecycleState.get();
+            if ((s & STOP_BIT) != 0L) {
+                droppedEventsAfterStop.incrementAndGet();
+                return false;
+            }
+            if (lifecycleState.compareAndSet(s, s + 1L)) {
+                break;
+            }
+        }
+        try {
+            Runnable hook = postGateBeforeOfferHook;
+            if (hook != null) {
+                hook.run();
+            }
+            eventInbox.offer(ev);
+            acceptedEventsBeforeStop.incrementAndGet();
+            return true;
+        } finally {
+            long after = lifecycleState.decrementAndGet();
+            if (after == STOP_BIT) {
+                synchronized (shutdownWaitMonitor) {
+                    shutdownWaitMonitor.notifyAll();
+                }
+            }
+        }
+    }
+
+    // ==================== Thread-Safe Read-Only Monitoring APIs ====================
+
+    public TrackerMetricsSnapshot snapshotMetrics() {
+        TrackerMetricsSnapshot base = publishedSnapshot;
+        return new TrackerMetricsSnapshot(
+                isServerStopped(),
+                base.queuedRecordCount(),
+                base.inFlightCount(),
+                base.historySize(),
+                base.historyCapacity(),
+                base.totalRegistered(),
+                base.totalCommittedInFlight(),
+                base.asyncSuccessCount(),
+                base.asyncFailureCount(),
+                base.lateOrDuplicateCallbackIgnoredCount(),
+                base.disconnectRaceSettledCount(),
+                base.shutdownSettledCount(),
+                base.forgetWhileInFlightCount(),
+                base.historyEvictedCount(),
+                acceptedEventsBeforeStop.get(),
+                droppedEventsAfterStop.get(),
+                eventInbox.size()
+        );
+    }
+
+    public boolean isServerStopped() { return (lifecycleState.get() & STOP_BIT) != 0L; }
+    public int pendingInboxSize() { return eventInbox.size(); }
+    public int historyCapacity() { return historyCapacity; }
+    public long acceptedEventsBeforeStop() { return acceptedEventsBeforeStop.get(); }
+    public long droppedEventsAfterStop() { return droppedEventsAfterStop.get(); }
 
     // ==================== Server Main Thread Exclusive Methods ====================
 
+    public void publishMetricsSnapshot() {
+        assertMainThread();
+        this.publishedSnapshot = buildSnapshot();
+    }
+
+    private TrackerMetricsSnapshot buildSnapshot() {
+        return new TrackerMetricsSnapshot(
+                isServerStopped(),
+                queuedRecords.size(),
+                inFlightRecords.size(),
+                historyRing.size(),
+                historyCapacity,
+                totalRegistered,
+                totalCommittedInFlight,
+                asyncSuccessCount,
+                asyncFailureCount,
+                lateOrDuplicateCallbackIgnoredCount,
+                disconnectRaceSettledCount,
+                shutdownSettledCount,
+                forgetWhileInFlightCount,
+                historyEvictedCount,
+                acceptedEventsBeforeStop.get(),
+                droppedEventsAfterStop.get(),
+                eventInbox.size()
+        );
+    }
+
     public void registerSession(ReferenceScheduler.PlayerState player) {
         assertMainThread();
-        if (serverStopped) {
+        if (isServerStopped()) {
             return;
         }
         activeSessions.put(player.sessionKey, player);
     }
 
-    /**
-     * Drains queued async ChannelFuture events on the server main thread and applies state transitions.
-     *
-     * @param maxEvents maximum events to process this call (Integer.MAX_VALUE for full drain)
-     * @return number of inbox events consumed
-     */
     public int drainAsyncEvents(int maxEvents) {
         assertMainThread();
         int processed = 0;
@@ -188,25 +275,22 @@ public final class AsyncDispatchTracker {
             applyAsyncEventOnMainThread(ev);
             processed++;
         }
+        publishMetricsSnapshot();
         return processed;
     }
 
     private void applyAsyncEventOnMainThread(AsyncEvent ev) {
-        // Check active in-flight map FIRST: sole authority for live async completions
         TokenRecord rec = inFlightRecords.get(ev.dispatchToken());
         if (rec == null) {
-            // Token already completed, settled on disconnect/shutdown, or evicted from history -> idempotent ignore
             lateOrDuplicateCallbackIgnoredCount++;
             return;
         }
-        // Session identity guard: old/mismatched PlayerSessionKey can never mutate another session
         if (!rec.sessionKey.equals(ev.sessionKey())) {
             lateOrDuplicateCallbackIgnoredCount++;
             return;
         }
         ReferenceScheduler.PlayerState owner = activeSessions.get(rec.sessionKey);
         if (owner == null) {
-            // Session already destroyed; retire token cleanly without touching any new session for same UUID
             inFlightRecords.remove(ev.dispatchToken());
             subInFlightSessionBytes(rec.sessionKey, rec.estimatedPayloadBytes);
             recordTerminal(rec, TaskState.SETTLED_ON_DISCONNECT);
@@ -221,7 +305,6 @@ public final class AsyncDispatchTracker {
             recordTerminal(rec, TaskState.FUTURE_SUCCEEDED);
             asyncSuccessCount++;
         } else {
-            // CRITICAL: Async failure NEVER re-enqueues and NEVER rolls back TickBudgetLedger/deficit/debt
             recordTerminal(rec, TaskState.FUTURE_FAILED);
             owner.asyncWriteFailures++;
             asyncFailureCount++;
@@ -230,7 +313,7 @@ public final class AsyncDispatchTracker {
 
     public void registerQueued(ReferenceScheduler.PlayerState player, long dispatchToken, long chunkKey, long bytes) {
         assertMainThread();
-        if (serverStopped) {
+        if (isServerStopped()) {
             throw new IllegalStateException("Cannot register queued token after server stop");
         }
         activeSessions.putIfAbsent(player.sessionKey, player);
@@ -250,7 +333,6 @@ public final class AsyncDispatchTracker {
                 && !inFlightRecords.containsKey(dispatchToken);
     }
 
-    /** Phase 1 (RESERVED): Marks a QUEUED token as RESERVED prior to sink.dispatch(). */
     public void markReserved(long dispatchToken, PlayerSessionKey expectedSession) {
         assertMainThread();
         if (!canReserve(dispatchToken, expectedSession)) {
@@ -259,7 +341,6 @@ public final class AsyncDispatchTracker {
         queuedRecords.get(dispatchToken).state = TaskState.RESERVED;
     }
 
-    /** Phase 2a (RELEASE_RESERVATION): Reverts RESERVED -> QUEUED on sync unwritable/reject. */
     public void releaseReservationToQueued(long dispatchToken) {
         assertMainThread();
         TokenRecord rec = queuedRecords.get(dispatchToken);
@@ -269,7 +350,6 @@ public final class AsyncDispatchTracker {
         rec.state = TaskState.QUEUED;
     }
 
-    /** Phase 2b (COMMITTED -> IN_FLIGHT): Infallible promotion after CHANNEL_ACCEPTED. */
     public void finalizeReservedToInFlight(ReferenceScheduler.PlayerState player, long dispatchToken) {
         assertMainThread();
         TokenRecord rec = queuedRecords.remove(dispatchToken);
@@ -283,7 +363,6 @@ public final class AsyncDispatchTracker {
         totalCommittedInFlight++;
     }
 
-    /** Fail-stop path if an unrecoverable internal fault hits after CHANNEL_ACCEPTED. */
     public void settleReservedOnPostAcceptFault(long dispatchToken) {
         assertMainThread();
         TokenRecord rec = queuedRecords.remove(dispatchToken);
@@ -319,13 +398,8 @@ public final class AsyncDispatchTracker {
         recordTerminal(rec, TaskState.SKIPPED_STALE);
     }
 
-    /**
-     * Settles all IN_FLIGHT tokens belonging strictly to player.sessionKey (UUID + connectionEpoch)
-     * and unregisters that session. Never touches any other session for the same UUID.
-     */
     public int settleSessionOnDisconnect(ReferenceScheduler.PlayerState player) {
         assertMainThread();
-        // Drain any already-enqueued inbox events first so chronological ordering is preserved
         drainAsyncEvents(Integer.MAX_VALUE);
         activeSessions.remove(player.sessionKey);
 
@@ -342,16 +416,45 @@ public final class AsyncDispatchTracker {
         }
         inFlightBytesBySession.remove(player.sessionKey);
         player.inFlightChunkBytes = 0;
+        publishMetricsSnapshot();
         return settled;
     }
 
     /**
-     * Graceful server shutdown: rejects subsequent async posts, drains pending inbox events,
-     * and settles any remaining IN_FLIGHT tokens without leaking memory or throwing to EventLoop.
+     * Linearizable server shutdown protocol (P1-01):
+     * 1. Atomically set STOP_BIT so no new producer can acquire an offer slot.
+     * 2. Wait until all in-flight producers that passed the gate finish offer() & release.
+     * 3. Final drain of 100% of accepted events before clearing activeSessions.
+     * 4. Settle remaining IN_FLIGHT & QUEUED records to SETTLED_ON_SHUTDOWN and publish snapshot.
      */
     public int onServerStop() {
         assertMainThread();
-        serverStopped = true;
+        while (true) {
+            long s = lifecycleState.get();
+            if ((s & STOP_BIT) != 0L) {
+                break;
+            }
+            if (lifecycleState.compareAndSet(s, s | STOP_BIT)) {
+                break;
+            }
+        }
+
+        boolean interrupted = false;
+        while ((lifecycleState.get() & ACTIVE_PRODUCER_MASK) != 0L) {
+            synchronized (shutdownWaitMonitor) {
+                if ((lifecycleState.get() & ACTIVE_PRODUCER_MASK) != 0L) {
+                    try {
+                        shutdownWaitMonitor.wait(5L);
+                    } catch (InterruptedException ie) {
+                        interrupted = true;
+                    }
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+
         drainAsyncEvents(Integer.MAX_VALUE);
 
         int settled = 0;
@@ -372,6 +475,7 @@ public final class AsyncDispatchTracker {
         queuedRecords.clear();
         inFlightBytesBySession.clear();
         activeSessions.clear();
+        publishMetricsSnapshot();
         return settled;
     }
 
@@ -407,7 +511,17 @@ public final class AsyncDispatchTracker {
         player.inFlightChunkBytes -= bytes;
     }
 
-    // ==================== Main-Thread Queries & Diagnostics ====================
+    private void subInFlightSessionBytes(PlayerSessionKey sessionKey, long bytes) {
+        long cur = inFlightBytesBySession.getOrDefault(sessionKey, 0L);
+        long next = cur - bytes;
+        if (next <= 0L) {
+            inFlightBytesBySession.remove(sessionKey);
+        } else {
+            inFlightBytesBySession.put(sessionKey, next);
+        }
+    }
+
+    // ==================== Main-Thread-Only Queries & Counters (P1-03) ====================
 
     public TaskState stateOf(long dispatchToken) {
         assertMainThread();
@@ -415,7 +529,7 @@ public final class AsyncDispatchTracker {
         if (q != null) return q.state;
         TokenRecord f = inFlightRecords.get(dispatchToken);
         if (f != null) return f.state;
-        return historyLookup.get(dispatchToken); // null if evicted from bounded history
+        return historyLookup.get(dispatchToken);
     }
 
     public PlayerSessionKey sessionOfInFlight(long dispatchToken) {
@@ -435,16 +549,6 @@ public final class AsyncDispatchTracker {
         return out;
     }
 
-    private void subInFlightSessionBytes(PlayerSessionKey sessionKey, long bytes) {
-        long cur = inFlightBytesBySession.getOrDefault(sessionKey, 0L);
-        long next = cur - bytes;
-        if (next <= 0L) {
-            inFlightBytesBySession.remove(sessionKey);
-        } else {
-            inFlightBytesBySession.put(sessionKey, next);
-        }
-    }
-
     public long expectedInFlightBytesFor(PlayerSessionKey sessionKey) {
         assertMainThread();
         return inFlightBytesBySession.getOrDefault(sessionKey, 0L);
@@ -453,18 +557,13 @@ public final class AsyncDispatchTracker {
     public int queuedRecordCount() { assertMainThread(); return queuedRecords.size(); }
     public int inFlightCount() { assertMainThread(); return inFlightRecords.size(); }
     public int historySize() { assertMainThread(); return historyRing.size(); }
-    public int historyCapacity() { return historyCapacity; }
-    public int pendingInboxSize() { return eventInbox.size(); }
-    public boolean isServerStopped() { return serverStopped; }
-
-    public long totalRegistered() { return totalRegistered; }
-    public long totalCommittedInFlight() { return totalCommittedInFlight; }
-    public long asyncSuccessCount() { return asyncSuccessCount; }
-    public long asyncFailureCount() { return asyncFailureCount; }
-    public long lateOrDuplicateCallbackIgnoredCount() { return lateOrDuplicateCallbackIgnoredCount; }
-    public long disconnectRaceSettledCount() { return disconnectRaceSettledCount; }
-    public long shutdownSettledCount() { return shutdownSettledCount; }
-    public long forgetWhileInFlightCount() { return forgetWhileInFlightCount; }
-    public long historyEvictedCount() { return historyEvictedCount; }
-    public long droppedEventsAfterStop() { return droppedEventsAfterStop.get(); }
+    public long totalRegistered() { assertMainThread(); return totalRegistered; }
+    public long totalCommittedInFlight() { assertMainThread(); return totalCommittedInFlight; }
+    public long asyncSuccessCount() { assertMainThread(); return asyncSuccessCount; }
+    public long asyncFailureCount() { assertMainThread(); return asyncFailureCount; }
+    public long lateOrDuplicateCallbackIgnoredCount() { assertMainThread(); return lateOrDuplicateCallbackIgnoredCount; }
+    public long disconnectRaceSettledCount() { assertMainThread(); return disconnectRaceSettledCount; }
+    public long shutdownSettledCount() { assertMainThread(); return shutdownSettledCount; }
+    public long forgetWhileInFlightCount() { assertMainThread(); return forgetWhileInFlightCount; }
+    public long historyEvictedCount() { assertMainThread(); return historyEvictedCount; }
 }

@@ -199,6 +199,19 @@ public final class FairChunkScheduler {
         normalRrOrder.remove(p.sessionKey);
     }
 
+    public int onServerStop(List<PlayerState> allPlayers) {
+        for (PlayerState p : allPlayers) {
+            p.queue.drainAllForClear();
+            p.byteDeficit = 0;
+            p.chunkDeficit = 0;
+            p.byteDebt = 0;
+        }
+        admissionRrOrder.clear();
+        oversizedRrOrder.clear();
+        normalRrOrder.clear();
+        return tracker.onServerStop();
+    }
+
     public CoreTickSnapshot.TickSnapshot drainTick(List<PlayerState> allPlayers, double cpuScaleRaw,
                                                    List<String> tickInputEvents) {
         tickNumber++;
@@ -337,6 +350,7 @@ public final class FairChunkScheduler {
                 p.chunkDeficit = 0;
             }
         }
+        tracker.publishMetricsSnapshot();
 
         Map<PlayerSessionKey, CoreTickSnapshot.PlayerSnapshot> snaps = new LinkedHashMap<>();
         for (PlayerState p : allPlayers) {

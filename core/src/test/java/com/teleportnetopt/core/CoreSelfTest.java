@@ -12,13 +12,14 @@ public final class CoreSelfTest {
     private static final long KiB = 1024L;
     private static int passed = 0;
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         System.out.println("=== Teleport NetOpt Core (Java 17 Standalone) Self-Test ===");
         testSessionIdentityReconnect();
         testForgetAndReenqueueSameCoordinate();
         testTwoPhaseReservationRollbackOnUnwritable();
         testTier1AndTier2DebtAccounting();
         System.out.println("CORE SELF-TEST: ALL " + passed + " TESTS PASSED.");
+        CoreShutdownAndBoundaryTest.runAll();
     }
 
     private static void require(boolean cond, String msg) {

@@ -1,35 +1,25 @@
-# Teleport NetOpt 2.0.0 — DRR Reference Model & Verification Harness (v2.2.3)
+# Teleport NetOpt 2.0.0 — DRR Reference Model & Verification Harness (v2.2.4)
 
-Standalone pure-Java 17 verification harness for the v2.2.3 DRR scheduler, single-thread async ownership model, 2-phase dispatch reservation state machine, bounded memory lifecycle, fair active-player admission, long-horizon fairness (`FAIR-01..10`), and tick-by-tick Core-vs-Reference differential testing.
+Standalone pure-Java 17 verification harness for the v2.2.4 DRR scheduler, linearizable lock-free shutdown protocol, strict read-thread boundaries, 2-phase dispatch reservation, bounded memory lifecycle, fair active-player admission, extended fairness (`FAIR-01..14`), and full tick-by-tick Core-vs-Reference differential testing (`DIFF-01..10`).
 
-> **Scope notice**: This directory contains independent reference & verification assets — NOT Forge production source (`src/` remains untouched 1.2.5-p4). Concurrency tests (`CONC-01..10`) use Java `ExecutorService` to simulate concurrent EventLoop callbacks and do NOT represent real Netty I/O or Forge 47.4.29 verification (Gate 4 remains `NOT RUN`).
+> **Scope notice**: Independent reference & verification assets — NOT Forge production source (`src/` remains untouched 1.2.5-p4). Concurrency & shutdown-race tests use Java `ExecutorService` to simulate EventLoop threads and do NOT represent real Netty I/O or Forge 47.4.29 verification (Gate 4 remains `NOT RUN`).
 
-## Files
+## Verification Suites (84 Executed Checks Total across `core/` + `tnp-bench/drr-model/`)
 
-- `PlayerSessionKey.java` — Immutable `(UUID playerUuid, long connectionEpoch)` session identity.
-- `TickBudgetLedger.java` — Shared per-tick budget ledger with 2-phase `BudgetReservation` (`reserve` / `release` / `finalize`).
-- `AsyncDispatchTracker.java` — Single-thread state ownership + lock-free `ConcurrentLinkedQueue<AsyncEvent>` inbox + `assertMainThread()` + bounded FIFO history ring (`16,384`) + `onServerStop()`.
-- `ReferenceScheduler.java` — Full v2.2.3 DRR scheduler with O(1) `LinkedHashSet<PlayerSessionKey>` rings, fair active-player admission (`admissionRrOrder`), 2-phase dispatch reservation, and fail-stop post-accept isolation.
-- `InvariantChecker.java` — Bounded sliding-window I7 (`65,536`) + executable assertions for I1–I10 (I10a/b/c).
-- `TickStateComparator.java` — Tick-by-tick differential comparator with 6-field `DifferentialMismatchException`.
-- `CaseA.java` / `CaseB.java` — Deterministic Tier-1 & Tier-2 numerical walkthroughs.
-- `FixVerificationSuite.java` — `FIX-01`..`FIX-08` (token-scoped Forget, I7 uniqueness, async settlement).
-- `FairnessSuite.java` — `FAIR-01`..`FAIR-05` (preserved intact).
-- `AdversarialCases.java` — `ADV-1`..`ADV-9` (12-player login, CPU scale, NET_PAUSED, queue index, 6-field mismatch).
-- `ConcurrencyAsyncSuite.java` — `CONC-01`..`CONC-10` (real multi-threaded `ExecutorService` races + same-UUID reconnect + shutdown + thread-ownership guard).
-- `TxFaultInjectionSuite.java` — `TX-01`..`TX-11` (all 11 transaction fault-injection scenarios asserting all 8 state dimensions).
-- `BoundedMemoryAndAdmissionSuite.java` — `SOAK-1M` (1,000,004 task lifecycles) & `ADMIT-5000` (5,000 active players / 10,000 ticks fair admission).
-- `ExtendedFairnessSuite.java` — `FAIR-06`..`FAIR-10` (10,000-tick dual Tier-2, random sizes, join/leave churn, mixed P0/P1/P2/Tier-2, 500-tick pause/recovery).
-- `CoreReferenceDifferentialTest.java` — `DIFF-01`..`DIFF-04` (real tick-by-tick differential check between `core/` `FairChunkScheduler` and `ReferenceScheduler`).
+- `CoreSelfTest` + `CoreShutdownAndBoundaryTest` (in `core/src/test/`) — `CORE-01..04`, `SHUTDOWN-RACE-01..05`, `THREAD-READ-01..02`.
+- `CoreReferenceDifferentialTest` — `DIFF-01..10` (Case A/B, mixed lifecycle, 6-field mismatch, 500t random, 5,000-player fair admission, Tier-2/normal, Forget/re-enqueue/DimSwitch, NET_PAUSED/CPU scale, async/reconnect).
+- `ShutdownRaceAndBoundarySuite` — `REF-SHUTDOWN-RACE-01..05`, `REF-THREAD-READ`.
+- `StressFairnessSuite` — `FAIR-11..14` (5-seed random, equal arrival heterogeneous sizes, 3,000t backlog trend, N=100..5000 admission sweep).
+- `CaseA`, `CaseB`, `FixVerificationSuite` (`FIX-01..08`), `FairnessSuite` (`FAIR-01..05`), `AdversarialCases` (`ADV-1..9`), `ConcurrencyAsyncSuite` (`CONC-01..10`), `TxFaultInjectionSuite` (`TX-01..11`), `BoundedMemoryAndAdmissionSuite` (`SOAK-1M`, `ADMIT-5000`), `ExtendedFairnessSuite` (`FAIR-06..10`).
 
 ## Quick Run (Java 17+)
 
 ```powershell
-# 1. Build standalone pure Java 17 core/ module + run CoreSelfTest + CoreReferenceDifferentialTest
+# 1. Build standalone Core JAR + verify zero forbidden imports + CoreSelfTest + DIFF-01..10
 powershell -ExecutionPolicy Bypass -File core\scripts\build-core.ps1
 
-# 2. Run all 9 DRR reference suites (requires compiled core JAR on classpath for CoreReferenceDifferentialTest)
-Set-Location tnp-bench\drr-model
+# 2. Run all 11 DRR reference suites
+$coreJar = "core\build\libs\teleport-netopt-core-2.0.0-core-prototype-v2.2.4.jar"
 foreach ($s in @(
   "drrmodel.CaseA",
   "drrmodel.CaseB",
@@ -39,8 +29,10 @@ foreach ($s in @(
   "drrmodel.ConcurrencyAsyncSuite",
   "drrmodel.TxFaultInjectionSuite",
   "drrmodel.BoundedMemoryAndAdmissionSuite",
-  "drrmodel.ExtendedFairnessSuite"
+  "drrmodel.ExtendedFairnessSuite",
+  "drrmodel.ShutdownRaceAndBoundarySuite",
+  "drrmodel.StressFairnessSuite"
 )) {
-  java -cp out $s
+  java -cp "tnp-bench\drr-model\out;$coreJar" $s
 }
 ```
