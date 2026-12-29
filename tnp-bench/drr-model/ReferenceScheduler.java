@@ -2,23 +2,28 @@ package drrmodel;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
- * Standalone reference implementation of Teleport NetOpt 2.0.0 v2.2.1 DRR Scheduler.
- * Mirrors the v2.2.1 Engineering Design Specification pseudocode 1-to-1:
- * - Shared TickBudgetLedger across Tier-2, P0, P1, P2, and Work-Conserving passes.
- * - Explicit 4-stage dispatch commit pipeline: peekBest -> prepareDispatch -> dispatch -> commitDispatch
- *   with handleDispatchFailure().
- * - Pure Java (zero MC / Forge / Netty dependencies).
+ * Standalone reference implementation of Teleport NetOpt 2.0.0 v2.2.2 DRR Scheduler.
+ *
+ * Incorporates all P0 & P1 fixes from external review of commit 927a1e1:
+ * - P0-01: Forget is bound to queued task instances (dispatchToken); coordinate keys are NEVER permanently poisoned.
+ * - P0-02: Every enqueued chunk receives a unique monotonic dispatchToken; I7 enforces uniqueness per token.
+ * - P0-03: Full async ChannelFuture model via AsyncDispatchTracker (success, failure, duplicate callback,
+ *          disconnect race, Forget-vs-in-flight race).
+ * - P1-02: Stable player-ID round-robin rings (normalRrOrder / oversizedRrOrder) resilient to dynamic join/leave/pause.
+ * - P1-03: Explicit validate-before-mutate transaction boundary in commitDispatch().
+ * - P1-05: Strict qB >= 1 byte floor + configurable maxActivePlayersPerTick guard (eliminates qB == 0 starvation).
+ * - P1-06: I10a / I10b / I10c verified across personal credit, queue token lifecycle, and in-flight state.
+ * - P1-07: Emits TickStateComparator.TickSnapshot for differential Core testing.
  */
 public final class ReferenceScheduler {
 
     public static final long MIN_GLOBAL_BYTES_HARD_FLOOR = 64L * 1024L;
+    public static final long MIN_PLAYER_QUANTUM_BYTES = 1L;
 
     public enum NetState {
         NET_HEALTHY,
@@ -38,13 +43,19 @@ public final class ReferenceScheduler {
         CHANNEL_CLOSED,
         SYNC_WRITE_EXCEPTION,
         STALE_GENERATION,
-        CHUNK_FORGOTTEN
+        CANCELLED_TOKEN
     }
 
     public enum DispatchKind {
         NORMAL,
         TIER1,
         TIER2
+    }
+
+    private enum AttemptResult {
+        COMMITTED,
+        SKIPPED_ENTRY,
+        FAILED
     }
 
     public interface DispatchSink {
@@ -65,11 +76,22 @@ public final class ReferenceScheduler {
         public final int p0MaxSharePercent;
         public final int p0p1MaxSharePercent;
         public final boolean sortByDistance;
+        public final int maxActivePlayersPerTick;
 
         public Config(long globalMaxBytesPerTick, int globalMaxChunksPerTick,
                       long maxChunkBytesPerTick, int minChunkBudgetPerTick, int maxChunkBudgetPerTick,
                       int p0RadiusChunks, int p1RadiusChunks,
                       int p0MaxSharePercent, int p0p1MaxSharePercent, boolean sortByDistance) {
+            this(globalMaxBytesPerTick, globalMaxChunksPerTick, maxChunkBytesPerTick,
+                    minChunkBudgetPerTick, maxChunkBudgetPerTick, p0RadiusChunks, p1RadiusChunks,
+                    p0MaxSharePercent, p0p1MaxSharePercent, sortByDistance, 4096);
+        }
+
+        public Config(long globalMaxBytesPerTick, int globalMaxChunksPerTick,
+                      long maxChunkBytesPerTick, int minChunkBudgetPerTick, int maxChunkBudgetPerTick,
+                      int p0RadiusChunks, int p1RadiusChunks,
+                      int p0MaxSharePercent, int p0p1MaxSharePercent,
+                      boolean sortByDistance, int maxActivePlayersPerTick) {
             this.globalMaxBytesPerTick = globalMaxBytesPerTick;
             this.globalMaxChunksPerTick = globalMaxChunksPerTick;
             this.maxChunkBytesPerTick = maxChunkBytesPerTick;
@@ -80,6 +102,7 @@ public final class ReferenceScheduler {
             this.p0MaxSharePercent = p0MaxSharePercent;
             this.p0p1MaxSharePercent = p0p1MaxSharePercent;
             this.sortByDistance = sortByDistance;
+            this.maxActivePlayersPerTick = Math.max(1, maxActivePlayersPerTick);
         }
 
         public static Config defaultsKiB() {
@@ -88,6 +111,7 @@ public final class ReferenceScheduler {
     }
 
     public static final class ChunkItem {
+        public final long dispatchToken;
         public final String id;
         public final long key;
         public final int cx;
@@ -96,10 +120,15 @@ public final class ReferenceScheduler {
         public final long enqueueSeq;
         public final long estimatedPayloadBytes;
 
-        public ChunkItem(String id, int cx, int cz, int generation, long enqueueSeq, long estimatedPayloadBytes) {
+        public ChunkItem(long dispatchToken, String id, int cx, int cz, int generation,
+                         long enqueueSeq, long estimatedPayloadBytes) {
+            if (dispatchToken <= 0) {
+                throw new IllegalArgumentException("dispatchToken must be > 0");
+            }
             if (estimatedPayloadBytes <= 0) {
                 throw new IllegalArgumentException("estimatedPayloadBytes must be > 0");
             }
+            this.dispatchToken = dispatchToken;
             this.id = id;
             this.key = pack(cx, cz);
             this.cx = cx;
@@ -122,13 +151,24 @@ public final class ReferenceScheduler {
         private int lastSortChunkX = Integer.MIN_VALUE;
         private int lastSortChunkZ = Integer.MIN_VALUE;
 
-        public boolean enqueue(ChunkItem chunk, int maxQueued, int currentGeneration) {
+        /**
+         * Enqueues a chunk task with a fresh dispatchToken.
+         * If an older queued task exists for the same coordinate, it is replaced and returned via outReplaced[0]
+         * so the tracker can retire the superseded token cleanly.
+         */
+        public boolean enqueue(ChunkItem chunk, int maxQueued, int currentGeneration, ChunkItem[] outReplaced) {
+            if (outReplaced != null && outReplaced.length > 0) {
+                outReplaced[0] = null;
+            }
             if (chunk.generation != currentGeneration) {
                 return false;
             }
             Integer existingIdx = keyToIndex.get(chunk.key);
             if (existingIdx != null) {
                 ChunkItem old = items.get(existingIdx);
+                if (outReplaced != null && outReplaced.length > 0) {
+                    outReplaced[0] = old;
+                }
                 totalEstimatedBytes += (chunk.estimatedPayloadBytes - old.estimatedPayloadBytes);
                 items.set(existingIdx, chunk);
                 orderDirty = true;
@@ -145,10 +185,14 @@ public final class ReferenceScheduler {
             return true;
         }
 
-        public boolean cancelByKey(long key) {
+        /**
+         * Removes and returns the currently queued ChunkItem at chunkKey, or null if absent.
+         * Uses O(1) Swap-Remove and updates the moved element's index.
+         */
+        public ChunkItem cancelByKey(long key) {
             Integer idxObj = keyToIndex.remove(key);
             if (idxObj == null) {
-                return false;
+                return null;
             }
             int idx = idxObj;
             int lastIdx = items.size() - 1;
@@ -161,7 +205,7 @@ public final class ReferenceScheduler {
                 orderDirty = true;
             }
             items.remove(lastIdx);
-            return true;
+            return removed;
         }
 
         public void ensureOrdered(int playerChunkX, int playerChunkZ,
@@ -182,18 +226,17 @@ public final class ReferenceScheduler {
             orderDirty = false;
         }
 
-        /**
-         * Pure read-only peek of best element at array tail. No mutation.
-         */
+        /** Pure read-only peek of best element at array tail. Zero mutations. */
         public ChunkItem peekBest() {
             return items.isEmpty() ? null : items.get(items.size() - 1);
         }
 
-        public ChunkItem pollExactTail(long expectedKey) {
+        public ChunkItem pollExactTail(long expectedToken) {
             int lastIdx = items.size() - 1;
             ChunkItem tail = items.get(lastIdx);
-            if (tail.key != expectedKey) {
-                throw new IllegalStateException("Tail key mismatch during commit");
+            if (tail.dispatchToken != expectedToken) {
+                throw new IllegalStateException("Tail dispatchToken mismatch during commit: expected="
+                        + expectedToken + ", actual=" + tail.dispatchToken);
             }
             items.remove(lastIdx);
             keyToIndex.remove(tail.key);
@@ -201,11 +244,13 @@ public final class ReferenceScheduler {
             return tail;
         }
 
-        public void clear() {
+        public List<ChunkItem> drainAllForClear() {
+            List<ChunkItem> dropped = new ArrayList<>(items);
             items.clear();
             keyToIndex.clear();
             totalEstimatedBytes = 0;
             orderDirty = false;
+            return dropped;
         }
 
         public int size() { return items.size(); }
@@ -261,7 +306,6 @@ public final class ReferenceScheduler {
     public static final class PlayerState {
         public final String name;
         public final PlayerChunkQueue queue = new PlayerChunkQueue();
-        public final Set<Long> forgottenKeys = new HashSet<>();
         public int chunkX;
         public int chunkZ;
         public int currentGeneration = 1;
@@ -279,27 +323,21 @@ public final class ReferenceScheduler {
         public int totalSentChunks;
         public int closedDrops;
         public int failedDrops;
+        public long asyncWriteFailures;
+
+        // Fairness telemetry
+        public int activeTicks;
+        public int currentWaitStreak;
+        public int maxWaitTicks;
+        public long maxByteDeficitSeen;
+        public long maxByteDebtSeen;
 
         public PlayerState(String name) {
             this.name = name;
         }
 
-        public boolean isPaused() {
-            return netState == NetState.NET_PAUSED;
-        }
-
-        public boolean isThrottled() {
-            return netState == NetState.NET_THROTTLED;
-        }
-
-        public void switchDimension() {
-            queue.clear();
-            forgottenKeys.clear();
-            currentGeneration++;
-            byteDeficit = 0;
-            chunkDeficit = 0;
-            // Personal byteDebt is intentionally retained across dimension switches
-        }
+        public boolean isPaused() { return netState == NetState.NET_PAUSED; }
+        public boolean isThrottled() { return netState == NetState.NET_THROTTLED; }
     }
 
     public static final class TickReport {
@@ -311,14 +349,18 @@ public final class ReferenceScheduler {
         public final long debtRepaid;
         public final long globalDebtAfter;
         public final TickBudgetLedger ledger;
-        public final int oversizedRrAfter;
-        public final int normalRrAfter;
+        public final List<String> oversizedOrderAfter;
+        public final List<String> normalOrderAfter;
+        public final List<Long> committedTokens = new ArrayList<>();
         public final List<String> events = new ArrayList<>();
         public final Map<String, String> playerSnapshots = new LinkedHashMap<>();
+        public final TickStateComparator.TickSnapshot diffSnapshot;
 
         TickReport(int tick, long bgBytes, int gcChunks, long bpEffBytes,
                    long globalDebtBefore, long debtRepaid, long globalDebtAfter,
-                   TickBudgetLedger ledger, int oversizedRrAfter, int normalRrAfter) {
+                   TickBudgetLedger ledger, List<String> oversizedOrderAfter, List<String> normalOrderAfter,
+                   List<Long> committedTokens, List<String> events,
+                   Map<String, String> playerSnapshots, TickStateComparator.TickSnapshot diffSnapshot) {
             this.tick = tick;
             this.bgBytes = bgBytes;
             this.gcChunks = gcChunks;
@@ -327,29 +369,116 @@ public final class ReferenceScheduler {
             this.debtRepaid = debtRepaid;
             this.globalDebtAfter = globalDebtAfter;
             this.ledger = ledger;
-            this.oversizedRrAfter = oversizedRrAfter;
-            this.normalRrAfter = normalRrAfter;
+            this.oversizedOrderAfter = oversizedOrderAfter;
+            this.normalOrderAfter = normalOrderAfter;
+            this.committedTokens.addAll(committedTokens);
+            this.events.addAll(events);
+            this.playerSnapshots.putAll(playerSnapshots);
+            this.diffSnapshot = diffSnapshot;
         }
     }
 
     private final Config cfg;
     private final DispatchSink sink;
     private final InvariantChecker checker;
+    private final AsyncDispatchTracker tracker;
 
+    private long nextDispatchToken = 1L;
+    private long nextEnqueueSeq = 0L;
     private long globalByteDebt;
-    private int oversizedRrCursor;
-    private int normalRrCursor;
     private int tickNumber;
 
+    // P1-02: Stable player-ID round-robin rings (immune to list-index shift on join/leave/pause)
+    private final List<String> oversizedRrOrder = new ArrayList<>();
+    private final List<String> normalRrOrder = new ArrayList<>();
+
     public ReferenceScheduler(Config cfg, DispatchSink sink, InvariantChecker checker) {
+        this(cfg, sink, checker, new AsyncDispatchTracker());
+    }
+
+    public ReferenceScheduler(Config cfg, DispatchSink sink, InvariantChecker checker,
+                              AsyncDispatchTracker tracker) {
         this.cfg = cfg;
         this.sink = sink;
         this.checker = checker;
+        this.tracker = tracker;
     }
 
+    public AsyncDispatchTracker tracker() { return tracker; }
     public long globalByteDebt() { return globalByteDebt; }
-    public int oversizedRrCursor() { return oversizedRrCursor; }
-    public int normalRrCursor() { return normalRrCursor; }
+    public List<String> oversizedRrOrder() { return List.copyOf(oversizedRrOrder); }
+    public List<String> normalRrOrder() { return List.copyOf(normalRrOrder); }
+
+    /**
+     * Enqueues a chunk task for a player, always allocating a brand-new dispatchToken.
+     *
+     * @return the newly allocated dispatchToken, or -1 if rejected (stale generation or queue full)
+     */
+    public long enqueueChunk(PlayerState p, String id, int cx, int cz, int generation,
+                             long estimatedPayloadBytes, int maxQueued) {
+        long token = nextDispatchToken++;
+        ChunkItem item = new ChunkItem(token, id, cx, cz, generation, nextEnqueueSeq++, estimatedPayloadBytes);
+        ChunkItem[] replaced = new ChunkItem[1];
+        if (!p.queue.enqueue(item, maxQueued, p.currentGeneration, replaced)) {
+            return -1L;
+        }
+        tracker.registerQueued(token, p.name, item.key, estimatedPayloadBytes);
+        if (replaced[0] != null) {
+            tracker.markDroppedQueue(replaced[0].dispatchToken);
+        }
+        return token;
+    }
+
+    /**
+     * P0-01: Handles ClientboundForgetLevelChunkPacket for (cx, cz).
+     * Cancels ONLY the currently queued task instance (if any) at that coordinate.
+     * Does NOT permanently poison (cx, cz), and does NOT corrupt any in-flight token.
+     */
+    public long onForgetChunk(PlayerState p, int cx, int cz) {
+        long key = ChunkItem.pack(cx, cz);
+        tracker.hasInFlightForCoordinate(p.name, key); // records race metric if an older token is in-flight
+        ChunkItem cancelled = p.queue.cancelByKey(key);
+        if (cancelled != null) {
+            tracker.markCancelledForget(cancelled.dispatchToken);
+            return cancelled.dispatchToken;
+        }
+        return -1L;
+    }
+
+    /** Handles dimension switch: drops all queued chunks, bumps generation, clears deficit (keeps personal debt). */
+    public void onDimensionSwitch(PlayerState p) {
+        for (ChunkItem dropped : p.queue.drainAllForClear()) {
+            tracker.markDroppedQueue(dropped.dispatchToken);
+        }
+        p.currentGeneration++;
+        p.byteDeficit = 0;
+        p.chunkDeficit = 0;
+    }
+
+    /** Handles player disconnect/quit: drops queued chunks, settles in-flight tokens, removes from RR rings. */
+    public void onPlayerDisconnect(PlayerState p) {
+        List<ChunkItem> dropped = p.queue.drainAllForClear();
+        for (ChunkItem c : dropped) {
+            tracker.markDroppedQueue(c.dispatchToken);
+        }
+        p.closedDrops += dropped.size();
+        p.byteDeficit = 0;
+        p.chunkDeficit = 0;
+        p.byteDebt = 0;
+        tracker.settleAllOnDisconnect(p);
+        oversizedRrOrder.remove(p.name);
+        normalRrOrder.remove(p.name);
+    }
+
+    /** Explicit hook for FIX-02 to verify duplicate commit of an already-committed dispatchToken is rejected. */
+    public void attemptDuplicateCommitForTest(long dispatchToken) {
+        if (checker != null) {
+            checker.verifyTokenNotCommitted(dispatchToken);
+        }
+        if (!tracker.canTransitionToInFlight(dispatchToken)) {
+            throw new IllegalStateException("I7/I10b rejected duplicate commit for dispatchToken=" + dispatchToken);
+        }
+    }
 
     public TickReport drainTick(List<PlayerState> allPlayers, double cpuScaleRaw) {
         tickNumber++;
@@ -368,42 +497,61 @@ public final class ReferenceScheduler {
         globalByteDebt -= debtRepaid;
         TickBudgetLedger ledger = new TickBudgetLedger(bg, gc, debtRepaid);
         List<String> events = new ArrayList<>();
+        List<Long> committedTokens = new ArrayList<>();
 
-        // Filter active, non-isolated, non-paused players
-        List<PlayerState> active = new ArrayList<>();
+        // Sync stable RR rings with current player roster (P1-02)
+        Map<String, PlayerState> activeByName = new LinkedHashMap<>();
+        Map<String, PlayerState> presentByName = new HashMap<>();
+        for (PlayerState p : allPlayers) {
+            presentByName.put(p.name, p);
+            if (!oversizedRrOrder.contains(p.name)) {
+                oversizedRrOrder.add(p.name);
+            }
+            if (!normalRrOrder.contains(p.name)) {
+                normalRrOrder.add(p.name);
+            }
+        }
+        oversizedRrOrder.removeIf(name -> !presentByName.containsKey(name));
+        normalRrOrder.removeIf(name -> !presentByName.containsKey(name));
+
+        // Filter active, non-isolated, non-paused players (capped by maxActivePlayersPerTick per P1-05)
+        Map<String, Integer> sentBeforeTick = new HashMap<>();
         for (PlayerState p : allPlayers) {
             p.lastQuantumBytes = 0;
             p.lastQuantumChunks = 0;
+            sentBeforeTick.put(p.name, p.totalSentChunks);
             if (p.isolated || p.isPaused()) {
                 continue; // NET_PAUSED: deficit and debt strictly frozen
             }
             p.queue.ensureOrdered(p.chunkX, p.chunkZ, cfg.p0RadiusChunks, cfg.p1RadiusChunks, cfg.sortByDistance);
             if (!p.queue.isEmpty()) {
-                active.add(p);
+                if (activeByName.size() < cfg.maxActivePlayersPerTick) {
+                    activeByName.put(p.name, p);
+                    p.activeTicks++;
+                }
             } else {
                 p.byteDeficit = 0;
                 p.chunkDeficit = 0;
             }
         }
 
-        int n = active.size();
+        int n = activeByName.size();
         if (n > 0) {
-            oversizedRrCursor %= n;
-            normalRrCursor %= n;
-
             // ===== Steps 3, 4, 5: Quantum -> Personal Debt Repayment -> Deficit Update =====
             int totalWeight = 0;
-            for (PlayerState p : active) {
+            for (PlayerState p : activeByName.values()) {
                 totalWeight += (p.isThrottled() ? 1 : 2);
             }
             int baseQC = (n <= gc)
                     ? Math.min(cfg.maxChunkBudgetPerTick, Math.max(cfg.minChunkBudgetPerTick, gc / n))
                     : 1;
 
-            for (PlayerState p : active) {
-                long qB = p.isThrottled()
-                        ? Math.min(bpEff / 2L, bg / totalWeight)
+            for (PlayerState p : activeByName.values()) {
+                // P1-05: Strict >= 1 B/tick floor so no active non-paused player ever receives qB == 0
+                long rawQB = p.isThrottled()
+                        ? Math.min(Math.max(MIN_PLAYER_QUANTUM_BYTES, bpEff / 2L), bg / totalWeight)
                         : Math.min(bpEff, (2L * bg) / totalWeight);
+                long qB = Math.max(MIN_PLAYER_QUANTUM_BYTES, rawQB);
                 int qC = baseQC;
                 p.lastQuantumBytes = qB;
                 p.lastQuantumChunks = qC;
@@ -416,6 +564,8 @@ public final class ReferenceScheduler {
                 // Steps 4-5: Update deficit (positive qBNet only when byteDebt == 0)
                 p.byteDeficit = Math.min(playerDeficitCap, p.byteDeficit + qBNet);
                 p.chunkDeficit = Math.min(playerChunkCap, p.chunkDeficit + qC);
+                p.maxByteDeficitSeen = Math.max(p.maxByteDeficitSeen, p.byteDeficit);
+                p.maxByteDebtSeen = Math.max(p.maxByteDebtSeen, p.byteDebt);
                 if (checker != null) {
                     checker.checkPlayerInvariants(p);
                 }
@@ -426,10 +576,10 @@ public final class ReferenceScheduler {
             if (debtRepaid == 0 && globalByteDebt == 0
                     && ledger.bytesLeft() == bg && ledger.chunksLeft() >= 1) {
                 for (int prio = 0; prio <= 2 && !tier2Committed; prio++) {
-                    for (int off = 0; off < n; off++) {
-                        int idx = (oversizedRrCursor + off) % n;
-                        PlayerState p = active.get(idx);
-                        if (p.isolated || p.isPaused() || p.byteDebt > 0) {
+                    for (int i = 0; i < oversizedRrOrder.size(); i++) {
+                        String name = oversizedRrOrder.get(i);
+                        PlayerState p = activeByName.get(name);
+                        if (p == null || p.isolated || p.isPaused() || p.byteDebt > 0) {
                             continue;
                         }
                         ChunkItem head = p.queue.peekBest();
@@ -441,8 +591,9 @@ public final class ReferenceScheduler {
                             continue;
                         }
                         if (attemptDispatch(p, head, ledger, TickBudgetLedger.Stage.TIER2,
-                                DispatchKind.TIER2, Long.MAX_VALUE, 1, events) == AttemptResult.COMMITTED) {
-                            oversizedRrCursor = (idx + 1) % n;
+                                DispatchKind.TIER2, Long.MAX_VALUE, 1, committedTokens, events)
+                                == AttemptResult.COMMITTED) {
+                            rotateToBack(oversizedRrOrder, name);
                             tier2Committed = true;
                             break;
                         }
@@ -450,77 +601,94 @@ public final class ReferenceScheduler {
                 }
             }
 
-            // ===== Phase B (Steps 6, 7, 8): P0 -> P1 -> P2 Dual-Dimension Priority Passes =====
+            // ===== Phase B (Steps 6, 7, 8): P0 -> P1 -> P2 -> Work-Conserving (shared ledger) =====
             if (!tier2Committed && ledger.bytesLeft() > 0 && ledger.chunksLeft() > 0) {
                 long phaseBAvailB = ledger.bytesLeft();
                 int phaseBAvailC = ledger.chunksLeft();
 
                 // Pass P0
-                boolean hasHeadP1OrP2 = hasHeadInPriority(active, 1) || hasHeadInPriority(active, 2);
+                boolean hasHeadP1OrP2 = hasHeadInPriority(activeByName, 1) || hasHeadInPriority(activeByName, 2);
                 int p0C = hasHeadP1OrP2 ? (phaseBAvailC * cfg.p0MaxSharePercent / 100) : phaseBAvailC;
                 long p0B = hasHeadP1OrP2 ? (phaseBAvailB * cfg.p0MaxSharePercent / 100) : phaseBAvailB;
-                runPriorityPass(0, TickBudgetLedger.Stage.P0, p0C, p0B, active, bg, bpEff, ledger, events);
+                runPriorityPass(0, TickBudgetLedger.Stage.P0, p0C, p0B, activeByName, bg, bpEff, ledger, committedTokens, events);
 
-                // Pass P1 (reads live ledger.chunksLeft() / ledger.bytesLeft() after P0)
-                boolean hasHeadP2 = hasHeadInPriority(active, 2);
+                // Pass P1 (reads live ledger balances)
+                boolean hasHeadP2 = hasHeadInPriority(activeByName, 2);
                 int p2FloorC = hasHeadP2 ? (phaseBAvailC * (100 - cfg.p0p1MaxSharePercent) / 100) : 0;
                 long p2FloorB = hasHeadP2 ? (phaseBAvailB * (100 - cfg.p0p1MaxSharePercent) / 100) : 0;
                 int p1C = Math.max(0, ledger.chunksLeft() - p2FloorC);
                 long p1B = Math.max(0, ledger.bytesLeft() - p2FloorB);
-                runPriorityPass(1, TickBudgetLedger.Stage.P1, p1C, p1B, active, bg, bpEff, ledger, events);
+                runPriorityPass(1, TickBudgetLedger.Stage.P1, p1C, p1B, activeByName, bg, bpEff, ledger, committedTokens, events);
 
-                // Pass P2 (reads live ledger.chunksLeft() / ledger.bytesLeft() after P1)
+                // Pass P2 (reads live ledger balances)
                 runPriorityPass(2, TickBudgetLedger.Stage.P2,
-                        ledger.chunksLeft(), ledger.bytesLeft(), active, bg, bpEff, ledger, events);
+                        ledger.chunksLeft(), ledger.bytesLeft(), activeByName, bg, bpEff, ledger, committedTokens, events);
 
                 // Work-Conserving Pass (reads live ledger balances)
-                runWorkConservingPass(active, bg, bpEff, ledger, events);
+                runWorkConservingPass(activeByName, bg, bpEff, ledger, committedTokens, events);
             }
         }
 
-        // ===== Step 12: Post-tick empty queue deficit cleanup & invariant verification =====
+        // ===== Step 12: Post-tick telemetry, empty-queue deficit cleanup & invariant checks =====
         for (PlayerState p : allPlayers) {
             p.queue.verifyIndexIntegrity();
+            if (activeByName.containsKey(p.name)) {
+                int deltaSent = p.totalSentChunks - sentBeforeTick.getOrDefault(p.name, 0);
+                if (deltaSent > 0) {
+                    p.currentWaitStreak = 0;
+                } else if (!p.queue.isEmpty() && !p.isPaused() && !p.isolated) {
+                    p.currentWaitStreak++;
+                    p.maxWaitTicks = Math.max(p.maxWaitTicks, p.currentWaitStreak);
+                }
+            }
             if (p.queue.isEmpty()) {
                 p.byteDeficit = 0;
                 p.chunkDeficit = 0;
             }
+            p.maxByteDeficitSeen = Math.max(p.maxByteDeficitSeen, p.byteDeficit);
+            p.maxByteDebtSeen = Math.max(p.maxByteDebtSeen, p.byteDebt);
         }
 
         if (checker != null) {
-            checker.checkTickEnd(tickNumber, allPlayers, ledger, debtBefore, globalByteDebt);
+            checker.checkTickEnd(tickNumber, allPlayers, ledger, debtBefore, globalByteDebt, tracker);
         }
 
-        TickReport report = new TickReport(tickNumber, bg, gc, bpEff, debtBefore, debtRepaid,
-                globalByteDebt, ledger, oversizedRrCursor, normalRrCursor);
-        report.events.addAll(events);
+        Map<String, String> textSnaps = new LinkedHashMap<>();
+        Map<String, TickStateComparator.PlayerTickSnapshot> diffPlayers = new LinkedHashMap<>();
         for (PlayerState p : allPlayers) {
-            report.playerSnapshots.put(p.name,
-                    String.format("state=%s qB=%dKiB def=%dKiB debt=%dKiB cDef=%d q=%d",
+            textSnaps.put(p.name,
+                    String.format("state=%s qB=%dKiB def=%dKiB debt=%dKiB cDef=%d q=%d inFl=%dKiB",
                             p.netState.name().replace("NET_", ""),
                             p.lastQuantumBytes / 1024,
                             p.byteDeficit / 1024,
                             p.byteDebt / 1024,
                             p.chunkDeficit,
-                            p.queue.size()));
+                            p.queue.size(),
+                            p.inFlightChunkBytes / 1024));
+            diffPlayers.put(p.name, new TickStateComparator.PlayerTickSnapshot(
+                    p.name, p.netState.name(), p.lastQuantumBytes, p.lastQuantumChunks,
+                    p.byteDeficit, p.byteDebt, p.chunkDeficit, p.queue.size(),
+                    p.inFlightChunkBytes, p.totalSentBytes, p.totalSentChunks));
         }
-        return report;
-    }
 
-    private enum AttemptResult {
-        COMMITTED,
-        SKIPPED_ENTRY,
-        FAILED
+        TickStateComparator.TickSnapshot diffSnap = new TickStateComparator.TickSnapshot(
+                tickNumber, bg, gc, bpEff, debtBefore, debtRepaid, globalByteDebt,
+                ledger.bytesConsumed(), ledger.chunksConsumed(), ledger.bytesLeft(), ledger.chunksLeft(),
+                ledger.isTier2Committed(), ledger.isOversizedCommitted(),
+                List.copyOf(committedTokens), diffPlayers);
+
+        return new TickReport(tickNumber, bg, gc, bpEff, debtBefore, debtRepaid,
+                globalByteDebt, ledger, List.copyOf(oversizedRrOrder), List.copyOf(normalRrOrder),
+                committedTokens, events, textSnaps, diffSnap);
     }
 
     private void runPriorityPass(int prio, TickBudgetLedger.Stage stage,
                                  int passChunkCap, long passByteCap,
-                                 List<PlayerState> active, long bg, long bpEff,
-                                 TickBudgetLedger ledger, List<String> events) {
+                                 Map<String, PlayerState> activeByName, long bg, long bpEff,
+                                 TickBudgetLedger ledger, List<Long> committedTokens, List<String> events) {
         if (passChunkCap <= 0 || passByteCap <= 0 || ledger.chunksLeft() <= 0 || ledger.bytesLeft() <= 0) {
             return;
         }
-        int n = active.size();
         int passChunksSpent = 0;
         long passBytesSpent = 0;
 
@@ -529,10 +697,10 @@ public final class ReferenceScheduler {
             long remPassB = Math.min(passByteCap - passBytesSpent, ledger.bytesLeft());
             int remPassC = Math.min(passChunkCap - passChunksSpent, ledger.chunksLeft());
             if (remPassC >= 1 && remPassB > bpEff) {
-                for (int off = 0; off < n; off++) {
-                    int idx = (oversizedRrCursor + off) % n;
-                    PlayerState p = active.get(idx);
-                    if (p.isolated || p.isPaused() || p.byteDebt > 0) {
+                for (int i = 0; i < oversizedRrOrder.size(); i++) {
+                    String name = oversizedRrOrder.get(i);
+                    PlayerState p = activeByName.get(name);
+                    if (p == null || p.isolated || p.isPaused() || p.byteDebt > 0) {
                         continue;
                     }
                     ChunkItem head = p.queue.peekBest();
@@ -544,11 +712,11 @@ public final class ReferenceScheduler {
                     long s = head.estimatedPayloadBytes;
                     if (s > bpEff && s <= bg && s <= remPassB) {
                         if (attemptDispatch(p, head, ledger, stage, DispatchKind.TIER1,
-                                passByteCap - passBytesSpent, passChunkCap - passChunksSpent, events)
-                                == AttemptResult.COMMITTED) {
+                                passByteCap - passBytesSpent, passChunkCap - passChunksSpent,
+                                committedTokens, events) == AttemptResult.COMMITTED) {
                             passBytesSpent += s;
                             passChunksSpent += 1;
-                            oversizedRrCursor = (idx + 1) % n;
+                            rotateToBack(oversizedRrOrder, name);
                             break;
                         }
                     }
@@ -556,83 +724,71 @@ public final class ReferenceScheduler {
             }
         }
 
-        // Step 7: Normal DRR round-robin within this priority tier
-        int idleStreak = 0;
-        while (idleStreak < n) {
-            long remPassB = Math.min(passByteCap - passBytesSpent, ledger.bytesLeft());
-            int remPassC = Math.min(passChunkCap - passChunksSpent, ledger.chunksLeft());
-            if (remPassC < 1 || remPassB <= 0) {
-                break;
-            }
-            int idx = normalRrCursor;
-            normalRrCursor = (normalRrCursor + 1) % n;
-            PlayerState p = active.get(idx);
-            if (p.isolated || p.isPaused() || p.byteDebt > 0 || p.chunkDeficit < 1) {
-                idleStreak++;
-                continue;
-            }
-            ChunkItem head = p.queue.peekBest();
-            if (head == null) {
-                idleStreak++;
-                continue;
-            }
-            if (priorityOf(head.cx, head.cz, p.chunkX, p.chunkZ,
-                    cfg.p0RadiusChunks, cfg.p1RadiusChunks) != prio) {
-                idleStreak++;
-                continue;
-            }
-            long s = head.estimatedPayloadBytes;
-            if (s <= bpEff && p.byteDeficit >= s && s <= remPassB) {
-                AttemptResult res = attemptDispatch(p, head, ledger, stage, DispatchKind.NORMAL,
-                        passByteCap - passBytesSpent, passChunkCap - passChunksSpent, events);
-                if (res == AttemptResult.COMMITTED) {
-                    passBytesSpent += s;
-                    passChunksSpent += 1;
-                    idleStreak = 0;
+        // Step 7: Normal DRR round-robin using stable normalRrOrder (P1-02)
+        boolean anyProgress = true;
+        while (anyProgress) {
+            anyProgress = false;
+            List<String> scanOrder = new ArrayList<>(normalRrOrder);
+            for (String name : scanOrder) {
+                long remPassB = Math.min(passByteCap - passBytesSpent, ledger.bytesLeft());
+                int remPassC = Math.min(passChunkCap - passChunksSpent, ledger.chunksLeft());
+                if (remPassC < 1 || remPassB <= 0) {
+                    return;
+                }
+                PlayerState p = activeByName.get(name);
+                if (p == null || p.isolated || p.isPaused() || p.byteDebt > 0 || p.chunkDeficit < 1) {
                     continue;
                 }
-                if (res == AttemptResult.SKIPPED_ENTRY) {
-                    idleStreak = 0; // Queue shrank; allow re-evaluating next head chunk in same pass
+                ChunkItem head = p.queue.peekBest();
+                if (head == null) continue;
+                if (priorityOf(head.cx, head.cz, p.chunkX, p.chunkZ,
+                        cfg.p0RadiusChunks, cfg.p1RadiusChunks) != prio) {
                     continue;
                 }
+                long s = head.estimatedPayloadBytes;
+                if (s <= bpEff && p.byteDeficit >= s && s <= remPassB) {
+                    AttemptResult res = attemptDispatch(p, head, ledger, stage, DispatchKind.NORMAL,
+                            passByteCap - passBytesSpent, passChunkCap - passChunksSpent,
+                            committedTokens, events);
+                    if (res == AttemptResult.COMMITTED) {
+                        passBytesSpent += s;
+                        passChunksSpent += 1;
+                        rotateToBack(normalRrOrder, name);
+                        anyProgress = true;
+                    } else if (res == AttemptResult.SKIPPED_ENTRY) {
+                        anyProgress = true;
+                    }
+                }
             }
-            idleStreak++;
         }
     }
 
-    private void runWorkConservingPass(List<PlayerState> active, long bg, long bpEff,
-                                       TickBudgetLedger ledger, List<String> events) {
+    private void runWorkConservingPass(Map<String, PlayerState> activeByName, long bg, long bpEff,
+                                       TickBudgetLedger ledger, List<Long> committedTokens, List<String> events) {
         if (ledger.bytesLeft() <= 0 || ledger.chunksLeft() <= 0) {
             return;
         }
         runPriorityPass(0, TickBudgetLedger.Stage.WORK_CONSERVING,
-                ledger.chunksLeft(), ledger.bytesLeft(), active, bg, bpEff, ledger, events);
+                ledger.chunksLeft(), ledger.bytesLeft(), activeByName, bg, bpEff, ledger, committedTokens, events);
         if (ledger.bytesLeft() > 0 && ledger.chunksLeft() > 0) {
             runPriorityPass(1, TickBudgetLedger.Stage.WORK_CONSERVING,
-                    ledger.chunksLeft(), ledger.bytesLeft(), active, bg, bpEff, ledger, events);
+                    ledger.chunksLeft(), ledger.bytesLeft(), activeByName, bg, bpEff, ledger, committedTokens, events);
         }
     }
 
-    /**
-     * Explicit 4-stage pipeline:
-     *   peekBest() [done by caller] -> prepareDispatch() -> dispatch() -> commitDispatch()
-     *                                                            |
-     *                                                       (on failure)
-     *                                                            v
-     *                                                  handleDispatchFailure()
-     */
     private AttemptResult attemptDispatch(PlayerState p, ChunkItem chunk, TickBudgetLedger ledger,
                                           TickBudgetLedger.Stage stage, DispatchKind kind,
-                                          long passBytesRem, int passChunksRem, List<String> events) {
-        // Stage 2: prepareDispatch() — pure pre-flight check, zero irreversible mutations
+                                          long passBytesRem, int passChunksRem,
+                                          List<Long> committedTokens, List<String> events) {
+        // Stage 2: prepareDispatch() — zero mutations
         FailureKind prepFail = prepareDispatch(p, chunk, ledger, kind, passBytesRem, passChunksRem);
         if (prepFail != null) {
             handleDispatchFailure(p, chunk, prepFail, events);
-            return (prepFail == FailureKind.STALE_GENERATION || prepFail == FailureKind.CHUNK_FORGOTTEN)
+            return (prepFail == FailureKind.STALE_GENERATION || prepFail == FailureKind.CANCELLED_TOKEN)
                     ? AttemptResult.SKIPPED_ENTRY : AttemptResult.FAILED;
         }
 
-        // Stage 3: dispatch() — hand packet to transport; ACCEPTED = Channel accepted write (L2)
+        // Stage 3: dispatch() — L2 synchronous Channel accept boundary
         DispatchOutcome outcome = sink.dispatch(p, chunk);
         if (outcome != DispatchOutcome.ACCEPTED) {
             FailureKind fail = switch (outcome) {
@@ -645,8 +801,8 @@ public final class ReferenceScheduler {
             return AttemptResult.FAILED;
         }
 
-        // Stage 4: commitDispatch() — atomic ledger, queue, and player state commit
-        commitDispatch(p, chunk, ledger, stage, kind, events);
+        // Stage 4: commitDispatch() — validate-before-mutate atomic commit
+        commitDispatch(p, chunk, ledger, stage, kind, committedTokens, events);
         return AttemptResult.COMMITTED;
     }
 
@@ -658,14 +814,14 @@ public final class ReferenceScheduler {
         if (chunk.generation != p.currentGeneration) {
             return FailureKind.STALE_GENERATION;
         }
-        if (p.forgottenKeys.contains(chunk.key)) {
-            return FailureKind.CHUNK_FORGOTTEN;
+        if (tracker.stateOf(chunk.dispatchToken) != AsyncDispatchTracker.TaskState.QUEUED) {
+            return FailureKind.CANCELLED_TOKEN;
         }
         if (p.isPaused() || !sink.isChannelWritable(p)) {
             return FailureKind.CHANNEL_UNWRITABLE;
         }
         if (kind == DispatchKind.TIER2) {
-            if (ledger.isOversizedCommitted() || ledger.chunksLeft() < 1) {
+            if (!ledger.canConsumeTier2(chunk.estimatedPayloadBytes)) {
                 throw new IllegalStateException("Tier-2 budget precondition failed");
             }
         } else {
@@ -677,22 +833,52 @@ public final class ReferenceScheduler {
         return null;
     }
 
+    /**
+     * P1-03: Two-phase validate-before-mutate commit so no exception can leave half-mutated state.
+     */
     private void commitDispatch(PlayerState p, ChunkItem chunk, TickBudgetLedger ledger,
-                                TickBudgetLedger.Stage stage, DispatchKind kind, List<String> events) {
+                                TickBudgetLedger.Stage stage, DispatchKind kind,
+                                List<Long> committedTokens, List<String> events) {
         long s = chunk.estimatedPayloadBytes;
+
+        // Phase 1: Validate ALL preconditions BEFORE mutating any structure
+        ChunkItem tail = p.queue.peekBest();
+        if (tail == null || tail.dispatchToken != chunk.dispatchToken) {
+            throw new IllegalStateException("Pre-commit queue tail mismatch");
+        }
+        if (p.byteDebt != 0) {
+            throw new IllegalStateException("Pre-commit player has unpaid personal debt");
+        }
+        if (!tracker.canTransitionToInFlight(chunk.dispatchToken)) {
+            throw new IllegalStateException("Pre-commit token not QUEUED: " + chunk.dispatchToken);
+        }
+        if (checker != null) {
+            checker.verifyTokenNotCommitted(chunk.dispatchToken);
+        }
+        if (kind == DispatchKind.TIER2) {
+            if (!ledger.canConsumeTier2(s)) {
+                throw new IllegalStateException("Pre-commit Tier-2 ledger check failed");
+            }
+        } else {
+            if (!ledger.canDispatch(s, 1)) {
+                throw new IllegalStateException("Pre-commit ledger check failed");
+            }
+            if (kind == DispatchKind.TIER1 && ledger.isOversizedCommitted()) {
+                throw new IllegalStateException("Pre-commit duplicate oversized in tick");
+            }
+        }
+
+        // Phase 2: Pure in-memory deterministic commit (no external I/O, no sink calls)
         long netCreditBefore = p.byteDeficit - p.byteDebt;
 
-        // 1. Remove chunk from queue
-        p.queue.pollExactTail(chunk.key);
+        p.queue.pollExactTail(chunk.dispatchToken);
 
-        // 2. Single-ledger player charge (enforces I1, I2, I3, I10)
         long fromDef = Math.min(p.byteDeficit, s);
         p.byteDeficit -= fromDef;
         long shortfall = s - fromDef;
         p.byteDebt += shortfall;
         p.chunkDeficit = Math.max(0, p.chunkDeficit - 1);
 
-        // 3. Single global budget ledger charge (enforces I4, I5, I6, I8, I9)
         if (kind == DispatchKind.TIER2) {
             long overrun = ledger.consumeTier2(s);
             globalByteDebt += overrun;
@@ -703,57 +889,56 @@ public final class ReferenceScheduler {
             }
         }
 
-        // 4. Stats & in-flight tracking
-        p.inFlightChunkBytes += s;
+        tracker.markInFlight(p, chunk.dispatchToken);
         p.totalSentBytes += s;
         p.totalSentChunks += 1;
+        committedTokens.add(chunk.dispatchToken);
 
         long netCreditAfter = p.byteDeficit - p.byteDebt;
         if (checker != null) {
-            checker.checkSingleCommit(p, chunk, netCreditBefore, netCreditAfter);
+            checker.checkSingleCommit(p, chunk, netCreditBefore, netCreditAfter, tracker);
         }
-        events.add(p.name + ":" + stage + ":" + kind + "(" + (s / 1024) + "KiB)");
+        events.add(p.name + ":" + stage + ":" + kind + "(#" + chunk.dispatchToken + "," + (s / 1024) + "KiB)");
     }
 
     private void handleDispatchFailure(PlayerState p, ChunkItem chunk, FailureKind kind, List<String> events) {
         switch (kind) {
             case CHANNEL_UNWRITABLE -> {
-                // Keep chunk in queue; zero charges; transition player to NET_PAUSED for remainder of tick
                 p.netState = NetState.NET_PAUSED;
                 events.add(p.name + ":FAIL_UNWRITABLE->PAUSED");
             }
             case CHANNEL_CLOSED -> {
-                // Drop remaining queue; clear deficit/debt/inFlight; zero global budget charge
-                p.closedDrops += p.queue.size();
-                p.queue.clear();
-                p.byteDeficit = 0;
-                p.chunkDeficit = 0;
-                p.byteDebt = 0;
-                p.inFlightChunkBytes = 0;
+                onPlayerDisconnect(p);
                 events.add(p.name + ":FAIL_CLOSED(drop=" + p.closedDrops + ")");
             }
             case SYNC_WRITE_EXCEPTION -> {
-                // Failure isolation: drop queue, isolate player, zero global budget charge
-                p.failedDrops += p.queue.size();
-                p.queue.clear();
+                List<ChunkItem> dropped = p.queue.drainAllForClear();
+                for (ChunkItem c : dropped) {
+                    tracker.markDroppedQueue(c.dispatchToken);
+                }
+                p.failedDrops += dropped.size();
                 p.byteDeficit = 0;
                 p.chunkDeficit = 0;
                 p.byteDebt = 0;
-                p.inFlightChunkBytes = 0;
+                tracker.settleAllOnDisconnect(p);
                 p.isolated = true;
                 sink.onFailureIsolation(p, "SYNC_WRITE_EXCEPTION");
                 events.add(p.name + ":FAIL_ISOLATED");
             }
-            case STALE_GENERATION, CHUNK_FORGOTTEN -> {
-                // Remove stale/forgotten entry without charging player or global budget
-                p.queue.pollExactTail(chunk.key);
-                events.add(p.name + ":SKIP_" + kind);
+            case STALE_GENERATION -> {
+                p.queue.pollExactTail(chunk.dispatchToken);
+                tracker.markSkippedStale(chunk.dispatchToken);
+                events.add(p.name + ":SKIP_STALE_GEN");
+            }
+            case CANCELLED_TOKEN -> {
+                p.queue.pollExactTail(chunk.dispatchToken);
+                events.add(p.name + ":SKIP_CANCELLED");
             }
         }
     }
 
-    private boolean hasHeadInPriority(List<PlayerState> active, int prio) {
-        for (PlayerState p : active) {
+    private boolean hasHeadInPriority(Map<String, PlayerState> activeByName, int prio) {
+        for (PlayerState p : activeByName.values()) {
             if (p.isolated || p.isPaused()) continue;
             ChunkItem h = p.queue.peekBest();
             if (h != null && priorityOf(h.cx, h.cz, p.chunkX, p.chunkZ,
@@ -764,10 +949,18 @@ public final class ReferenceScheduler {
         return false;
     }
 
+    private static void rotateToBack(List<String> order, String name) {
+        if (order.remove(name)) {
+            order.add(name);
+        }
+    }
+
     public static void printReport(TickReport r) {
         Map<String, Integer> compact = new LinkedHashMap<>();
         for (String e : r.events) {
-            compact.merge(e, 1, Integer::sum);
+            // Strip token id for compact multi-chunk display while preserving stage/kind/size
+            String key = e.replaceAll("#\\d+,", "");
+            compact.merge(key, 1, Integer::sum);
         }
         StringBuilder evSb = new StringBuilder();
         for (Map.Entry<String, Integer> en : compact.entrySet()) {
@@ -776,12 +969,12 @@ public final class ReferenceScheduler {
             if (en.getValue() > 1) evSb.append("x").append(en.getValue());
         }
         TickBudgetLedger l = r.ledger;
-        System.out.printf("T%d | BG=%dKiB GC=%d BP_eff=%dKiB | gDebt: %d->repaid %d->%dKiB | sent=%dKiB(%dc) [T2=%d P0=%d P1=%d P2=%d WC=%d] | left=%dKiB(%dc) | ovRR=%d nmRR=%d%n",
+        System.out.printf("T%d | BG=%dKiB GC=%d BP_eff=%dKiB | gDebt: %d->repaid %d->%dKiB | sent=%dKiB(%dc) [T2=%d P0=%d P1=%d P2=%d WC=%d] | left=%dKiB(%dc) | ovOrder=%s nmOrder=%s%n",
                 r.tick, r.bgBytes / 1024, r.gcChunks, r.bpEffBytes / 1024,
                 r.globalDebtBefore / 1024, r.debtRepaid / 1024, r.globalDebtAfter / 1024,
                 l.bytesConsumed() / 1024, l.chunksConsumed(),
                 l.chunksTier2(), l.chunksP0(), l.chunksP1(), l.chunksP2(), l.chunksWorkConserving(),
-                l.bytesLeft() / 1024, l.chunksLeft(), r.oversizedRrAfter, r.normalRrAfter);
+                l.bytesLeft() / 1024, l.chunksLeft(), r.oversizedOrderAfter, r.normalOrderAfter);
         System.out.println("    events : " + (evSb.length() == 0 ? "NONE" : evSb));
         System.out.print("    players: ");
         int i = 0;

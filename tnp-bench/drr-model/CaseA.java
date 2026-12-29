@@ -16,32 +16,45 @@ public final class CaseA {
         ReferenceScheduler scheduler = new ReferenceScheduler(cfg, ReferenceScheduler.healthySink(), checker);
 
         List<ReferenceScheduler.PlayerState> players = new ArrayList<>();
-        long seq = 0;
         for (String name : List.of("A", "B", "C")) {
             ReferenceScheduler.PlayerState p = new ReferenceScheduler.PlayerState(name);
-            // Put all chunks in P2 (Chebyshev dist >= 4), oversized chunk closest (dist=4)
-            p.queue.enqueue(new ReferenceScheduler.ChunkItem(name + "_ov", 4, 0, 1, seq++, 600L * 1024L), 1024, 1);
+            scheduler.enqueueChunk(p, name + "_ov", 4, 0, 1, 600L * 1024L, 1024);
             for (int i = 1; i <= 40; i++) {
-                p.queue.enqueue(new ReferenceScheduler.ChunkItem(name + "_" + i, 4 + i, 0, 1, seq++, 40L * 1024L), 1024, 1);
+                scheduler.enqueueChunk(p, name + "_" + i, 4 + i, 0, 1, 40L * 1024L, 1024);
             }
             players.add(p);
         }
         ReferenceScheduler.PlayerState d = new ReferenceScheduler.PlayerState("D");
         for (int i = 0; i < 60; i++) {
-            d.queue.enqueue(new ReferenceScheduler.ChunkItem("D_" + i, 4 + i, 0, 1, seq++, 40L * 1024L), 1024, 1);
+            scheduler.enqueueChunk(d, "D_" + i, 4 + i, 0, 1, 40L * 1024L, 1024);
         }
         players.add(d);
 
         for (int t = 1; t <= 5; t++) {
             ReferenceScheduler.TickReport r = scheduler.drainTick(players, 1.0);
             ReferenceScheduler.printReport(r);
+            // Settle L3 ChannelFuture async success for this tick's committed tokens
+            for (long token : r.committedTokens) {
+                settleOwner(scheduler, players, token);
+            }
         }
 
-        System.out.printf("CASE A SUMMARY: cumSent=%d KiB <= cumBG(%d KiB) + D_T(%d KiB) = %d KiB | committed=%d | ALL INVARIANTS I1-I10 PASS%n",
+        System.out.printf("CASE A SUMMARY: cumSent=%d KiB <= cumBG(%d KiB) + D_T(%d KiB) = %d KiB | committedTokens=%d | inFlightAfterSettle=%d | ALL INVARIANTS I1-I10 PASS%n",
                 checker.cumulativeSentBytes() / 1024,
                 checker.cumulativeBaseBudgetBytes() / 1024,
                 scheduler.globalByteDebt() / 1024,
                 (checker.cumulativeBaseBudgetBytes() + scheduler.globalByteDebt()) / 1024,
-                checker.committedChunkCount());
+                checker.committedTokenCount(),
+                scheduler.tracker().inFlightCount());
+    }
+
+    static void settleOwner(ReferenceScheduler scheduler, List<ReferenceScheduler.PlayerState> players, long token) {
+        String owner = scheduler.tracker().ownerOf(token);
+        for (ReferenceScheduler.PlayerState p : players) {
+            if (p.name.equals(owner)) {
+                scheduler.tracker().onFutureSuccess(p, token);
+                return;
+            }
+        }
     }
 }

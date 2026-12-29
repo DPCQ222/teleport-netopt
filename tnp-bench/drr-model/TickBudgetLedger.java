@@ -6,6 +6,7 @@ package drrmodel;
  * - No pass holds a stale primitive copy of globalBytesLeft or globalChunksLeft.
  * - Budgets can never go negative (enforces I5, I6).
  * - Each committed dispatch consumes budget exactly once.
+ * - Precondition helpers support validate-before-mutate transaction safety (P1-03).
  */
 public final class TickBudgetLedger {
 
@@ -56,6 +57,16 @@ public final class TickBudgetLedger {
         return bytes >= 0 && chunks >= 0 && bytesLeft >= bytes && chunksLeft >= chunks;
     }
 
+    public boolean canConsumeTier2(long packetBytes) {
+        return !tier2Committed
+                && !oversizedCommitted
+                && debtRepaidThisTick == 0
+                && bytesConsumed == 0
+                && chunksConsumed == 0
+                && chunksLeft >= 1
+                && packetBytes > tickGlobalBudgetBytes;
+    }
+
     public void consume(long bytes, int chunks, Stage stage) {
         if (stage == Stage.TIER2) {
             throw new IllegalArgumentException("Use consumeTier2() for Tier-2 dispatches");
@@ -85,17 +96,8 @@ public final class TickBudgetLedger {
      * @return overrun bytes to be added to globalByteDebt
      */
     public long consumeTier2(long packetBytes) {
-        if (tier2Committed || oversizedCommitted) {
-            throw new IllegalStateException("Oversized packet already committed in this tick");
-        }
-        if (debtRepaidThisTick != 0 || bytesConsumed != 0 || chunksConsumed != 0) {
-            throw new IllegalStateException("Tier-2 illegal after debt repayment or prior dispatch");
-        }
-        if (chunksLeft < 1) {
-            throw new IllegalStateException("No chunk budget left for Tier-2");
-        }
-        if (packetBytes <= tickGlobalBudgetBytes) {
-            throw new IllegalArgumentException("Packet is not Tier-2: " + packetBytes + " <= " + tickGlobalBudgetBytes);
+        if (!canConsumeTier2(packetBytes)) {
+            throw new IllegalStateException("Tier-2 precondition violated for packetBytes=" + packetBytes);
         }
         this.tier2OverrunBytes = packetBytes - tickGlobalBudgetBytes;
         this.bytesLeft = 0;
