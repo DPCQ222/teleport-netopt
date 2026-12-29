@@ -1,41 +1,34 @@
-# Teleport NetOpt
+# Teleport NetOpt (Minecraft 1.20.1 / Forge 47.4.29)
 
-Server-side teleport and network optimization mod for **Minecraft 1.20.1 / Forge 47.4.29 / Java 17**.  
-Client installation is **not required** (zero custom packets, protocol untouched).
+Server-side chunk-burst pacing, fair multi-player DRR scheduling, and network optimization mod for Minecraft 1.20.1 (Forge 47.4.29, Java 17). Zero client installation required; vanilla protocol preserved.
 
-## Repository Layout
+## Current Repository Status (v2.2.3 Engineering Audit)
 
-| Path | Description |
-| :--- | :--- |
-| `src/`, `build.gradle`, `gradle.properties` | **1.2.5-p4** baseline production source (tag: `v1.2.5-p4`, untouched) |
-| `docs/1.2.5-p4/` | 1.2.5-p4 changelog, Bundle/cross-thread audit, and stability/performance benchmark report |
-| `docs/design/` | **2.0.0 v2.2.2** Engineering Design Specification & DRR Mathematical Audit |
-| `docs/design/history/` | Earlier design revisions (v1, v2, v2.1, v2.2, v2.2.1) kept for review traceability |
-| `tnp-bench/drr-model/` | Standalone pure Java 17 DRR reference model, async lifecycle tracker, fairness suite & differential comparator |
+| Area | Status | Notes |
+|---|---|---|
+| `src/` (Forge Production Mod) | **1.2.5-p4 Untouched** | Strictly unmodified during v2.2.3 design & Core prototype audit |
+| `core/` (Pure Java 17 Core Prototype) | **Standalone Built & Verified** | Zero MC/Forge/Netty/fastutil/reflection deps; `CoreSelfTest` 4/4 PASS + `CoreReferenceDifferentialTest` 4/4 PASS |
+| `tnp-bench/drr-model/` (DRR Reference Model) | **61/61 Executed Checks PASS** | Includes `CaseA/B`, `FIX-01..08`, `FAIR-01..10`, `ADV-1..9`, `CONC-01..10`, `TX-01..11`, `SOAK-1M`, `ADMIT-5000`, `DIFF-01..04` |
+| Gate 4 (Real Netty & Forge 47.4.29 Integration) | **NOT RUN** | No Forge Mixins modified; `CONC-01..10` use simulated Java `ExecutorService`, NOT real Netty I/O |
 
-## Key Documents (Start Here for Review)
+## v2.2.3 Key Engineering Documents
 
-1. [Teleport NetOpt 2.0.0 Engineering Design Specification v2.2.2](docs/design/Teleport%20NetOpt%202.0.0%20Engineering%20Design%20Specification%20v2.2.2.md)
-2. [Teleport NetOpt v2.2.2 DRR Mathematical Audit](docs/design/Teleport%20NetOpt%20v2.2.2%20DRR%20Mathematical%20Audit.md)
-3. [DRR Reference Model README](tnp-bench/drr-model/README.md)
-4. [1.2.5-p4 稳定性与性能基准报告](docs/1.2.5-p4/TNP-1.2.5-p4-稳定性与性能基准报告.md)
+- [Teleport NetOpt v2.2.3 Engineering Design Specification.md](docs/design/Teleport%20NetOpt%20v2.2.3%20Engineering%20Design%20Specification.md)
+- [Teleport NetOpt v2.2.3 Engineering Audit Report.md](docs/design/Teleport%20NetOpt%20v2.2.3%20Engineering%20Audit%20Report.md)
+- [TEST-RESULTS.md](docs/design/TEST-RESULTS.md)
+- [FAIRNESS-RESULTS.md](docs/design/FAIRNESS-RESULTS.md)
+- [CHANGELOG-v2.2.3.md](docs/design/CHANGELOG-v2.2.3.md)
 
-## Run the Standalone DRR Reference Model (JDK 17+)
+## Quick Independent Core Build & Verification
 
 ```powershell
-cd tnp-bench/drr-model
-New-Item -ItemType Directory -Force -Path out | Out-Null
-javac --release 17 -encoding UTF-8 -Xlint:all -d out *.java
-java -cp out drrmodel.CaseA
-java -cp out drrmodel.CaseB
-java -cp out drrmodel.FixVerificationSuite
-java -cp out drrmodel.FairnessSuite
-java -cp out drrmodel.AdversarialCases
+# Windows (Pure JDK 17+, offline, zero external dependencies)
+powershell -ExecutionPolicy Bypass -File core\scripts\build-core.ps1
 ```
 
-## Gate Verification Status
+```bash
+# Linux / macOS (Pure JDK 17+, offline)
+bash core/scripts/build-core.sh
+```
 
-- **Gate 1** (`CaseA`, `CaseB`, `FIX-01..03`, `ADV-1..9`): **PASS** (verified on JDK `--release 17`)
-- **Gate 2** (`FAIR-01..05` fairness & Jain index): **PASS** (verified on JDK `--release 17`)
-- **Gate 3** (`FIX-04..08` async ChannelFuture / disconnect / Forget races): **PASS** (verified on JDK `--release 17`)
-- **Gate 4** (Forge 47.4.29 bytecode `V1`–`V8`, `V10`, L2–L4 real-server benchmarks): **NOT RUN** (production source untouched until Gate 4 preconditions are verified)
+> Standalone Gradle build (`core/build.gradle`) is also provided for JDK 17 runtime or Gradle 8.5+: `./gradlew -p core clean build --offline --no-daemon`.

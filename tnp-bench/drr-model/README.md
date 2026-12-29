@@ -1,28 +1,46 @@
-# Teleport NetOpt 2.0.0 — DRR Standalone Reference Model (`tnp-bench/drr-model`)
+# Teleport NetOpt 2.0.0 — DRR Reference Model & Verification Harness (v2.2.3)
 
-> **定位**：独立于生产源码的纯 Java 17 参考调度器、异步生命周期状态机、公平性实验与数学不变量验证资产（零 Minecraft / Forge / Netty 依赖）。  
-> **严格一致性**：类名、变量名、步骤顺序、公式与参数均与 `docs/design/Teleport NetOpt 2.0.0 Engineering Design Specification v2.2.2.md` 及 `docs/design/Teleport NetOpt v2.2.2 DRR Mathematical Audit.md` 保持 1-to-1 对齐。
+Standalone pure-Java 17 verification harness for the v2.2.3 DRR scheduler, single-thread async ownership model, 2-phase dispatch reservation state machine, bounded memory lifecycle, fair active-player admission, long-horizon fairness (`FAIR-01..10`), and tick-by-tick Core-vs-Reference differential testing.
 
-## 文件结构
+> **Scope notice**: This directory contains independent reference & verification assets — NOT Forge production source (`src/` remains untouched 1.2.5-p4). Concurrency tests (`CONC-01..10`) use Java `ExecutorService` to simulate concurrent EventLoop callbacks and do NOT represent real Netty I/O or Forge 47.4.29 verification (Gate 4 remains `NOT RUN`).
 
-- `TickBudgetLedger.java`：全服单 tick 唯一共享预算账本（支持 `canConsumeTier2` 预检、禁止负值与重复扣减）。
-- `AsyncDispatchTracker.java`：基于唯一 `dispatchToken` 的任务生命周期状态机（`QUEUED -> IN_FLIGHT -> FUTURE_SUCCEEDED / FUTURE_FAILED / SETTLED_ON_DISCONNECT`），彻底修复 Forget 坐标毒化（P0-01）、I7 唯一性（P0-02）与异步回调/断连/Forget 竞争（P0-03）。
-- `InvariantChecker.java`：逐包及逐 tick 断言全部 10 条数学不变量（I1～I10，含 `I10a/I10b/I10c` 与 `I8/I9` Tier-2 可执行断言）。
-- `TickStateComparator.java`：P1-07 差分测试契约（`TickSnapshot` + `assertTickEquals`），用于后续 Core 正式实现与参考模型的逐 tick 对拍。
-- `ReferenceScheduler.java`：v2.2.2 参考调度器（稳定玩家 ID 轮转环、validate-before-mutate 事务提交、`qB >= 1` 下界与 `maxActivePlayersPerTick`）。
-- `CaseA.java` / `CaseB.java`：Tier-1 与连续 Tier-2 逐 tick 复算。
-- `FixVerificationSuite.java`：Gate 1 & Gate 3 强制验证套件（`FIX-01` ～ `FIX-08`）。
-- `FairnessSuite.java`：Gate 2 强制公平性套件（`FAIR-01` ～ `FAIR-05`，含 Jain 公平指数、最大等待 tick、饥饿判定与权重比报表）。
-- `AdversarialCases.java`：9 组对抗与边界套件（`ADV-1` ～ `ADV-9`）。
+## Files
 
-## 编译与运行方式（JDK 17+）
+- `PlayerSessionKey.java` — Immutable `(UUID playerUuid, long connectionEpoch)` session identity.
+- `TickBudgetLedger.java` — Shared per-tick budget ledger with 2-phase `BudgetReservation` (`reserve` / `release` / `finalize`).
+- `AsyncDispatchTracker.java` — Single-thread state ownership + lock-free `ConcurrentLinkedQueue<AsyncEvent>` inbox + `assertMainThread()` + bounded FIFO history ring (`16,384`) + `onServerStop()`.
+- `ReferenceScheduler.java` — Full v2.2.3 DRR scheduler with O(1) `LinkedHashSet<PlayerSessionKey>` rings, fair active-player admission (`admissionRrOrder`), 2-phase dispatch reservation, and fail-stop post-accept isolation.
+- `InvariantChecker.java` — Bounded sliding-window I7 (`65,536`) + executable assertions for I1–I10 (I10a/b/c).
+- `TickStateComparator.java` — Tick-by-tick differential comparator with 6-field `DifferentialMismatchException`.
+- `CaseA.java` / `CaseB.java` — Deterministic Tier-1 & Tier-2 numerical walkthroughs.
+- `FixVerificationSuite.java` — `FIX-01`..`FIX-08` (token-scoped Forget, I7 uniqueness, async settlement).
+- `FairnessSuite.java` — `FAIR-01`..`FAIR-05` (preserved intact).
+- `AdversarialCases.java` — `ADV-1`..`ADV-9` (12-player login, CPU scale, NET_PAUSED, queue index, 6-field mismatch).
+- `ConcurrencyAsyncSuite.java` — `CONC-01`..`CONC-10` (real multi-threaded `ExecutorService` races + same-UUID reconnect + shutdown + thread-ownership guard).
+- `TxFaultInjectionSuite.java` — `TX-01`..`TX-11` (all 11 transaction fault-injection scenarios asserting all 8 state dimensions).
+- `BoundedMemoryAndAdmissionSuite.java` — `SOAK-1M` (1,000,004 task lifecycles) & `ADMIT-5000` (5,000 active players / 10,000 ticks fair admission).
+- `ExtendedFairnessSuite.java` — `FAIR-06`..`FAIR-10` (10,000-tick dual Tier-2, random sizes, join/leave churn, mixed P0/P1/P2/Tier-2, 500-tick pause/recovery).
+- `CoreReferenceDifferentialTest.java` — `DIFF-01`..`DIFF-04` (real tick-by-tick differential check between `core/` `FairChunkScheduler` and `ReferenceScheduler`).
+
+## Quick Run (Java 17+)
 
 ```powershell
-New-Item -ItemType Directory -Force -Path out | Out-Null
-javac --release 17 -encoding UTF-8 -d out *.java
-java -cp out drrmodel.CaseA
-java -cp out drrmodel.CaseB
-java -cp out drrmodel.FixVerificationSuite
-java -cp out drrmodel.FairnessSuite
-java -cp out drrmodel.AdversarialCases
+# 1. Build standalone pure Java 17 core/ module + run CoreSelfTest + CoreReferenceDifferentialTest
+powershell -ExecutionPolicy Bypass -File core\scripts\build-core.ps1
+
+# 2. Run all 9 DRR reference suites (requires compiled core JAR on classpath for CoreReferenceDifferentialTest)
+Set-Location tnp-bench\drr-model
+foreach ($s in @(
+  "drrmodel.CaseA",
+  "drrmodel.CaseB",
+  "drrmodel.FixVerificationSuite",
+  "drrmodel.FairnessSuite",
+  "drrmodel.AdversarialCases",
+  "drrmodel.ConcurrencyAsyncSuite",
+  "drrmodel.TxFaultInjectionSuite",
+  "drrmodel.BoundedMemoryAndAdmissionSuite",
+  "drrmodel.ExtendedFairnessSuite"
+)) {
+  java -cp out $s
+}
 ```

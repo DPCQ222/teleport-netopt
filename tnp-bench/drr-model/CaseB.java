@@ -34,9 +34,7 @@ public final class CaseB {
         for (int t = 1; t <= 8; t++) {
             ReferenceScheduler.TickReport r = scheduler.drainTick(players, 1.0);
             ReferenceScheduler.printReport(r);
-            for (long token : r.committedTokens) {
-                CaseA.settleOwner(scheduler, players, token);
-            }
+            CaseA.settleAllTokensSuccess(scheduler, r.committedTokens);
         }
 
         System.out.printf("CASE B SUMMARY: cumSent=%d KiB <= cumBG(%d KiB) + D_T(%d KiB) = %d KiB | committedTokens=%d | inFlightAfterSettle=%d | ALL INVARIANTS I1-I10 PASS%n",

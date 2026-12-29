@@ -1,12 +1,14 @@
 package drrmodel;
 
 /**
- * Single shared tick budget ledger for all priority passes (Tier-2, P0, P1, P2, Work-Conserving).
+ * Single shared tick budget ledger supporting explicit 2-phase reserve -> finalize / release
+ * transaction semantics (P0-02) across Tier-2, P0, P1, P2, and Work-Conserving passes.
+ *
  * Guarantees:
  * - No pass holds a stale primitive copy of globalBytesLeft or globalChunksLeft.
  * - Budgets can never go negative (enforces I5, I6).
- * - Each committed dispatch consumes budget exactly once.
- * - Precondition helpers support validate-before-mutate transaction safety (P1-03).
+ * - At most one active reservation at a time on the single server main thread.
+ * - Reserved bytes/chunks are held until finalized (on CHANNEL_ACCEPTED) or released (on sync reject/exception).
  */
 public final class TickBudgetLedger {
 
@@ -16,6 +18,27 @@ public final class TickBudgetLedger {
         P1,
         P2,
         WORK_CONSERVING
+    }
+
+    public static final class BudgetReservation {
+        public final long bytes;
+        public final int chunks;
+        public final Stage stage;
+        public final boolean tier1;
+        public final boolean tier2;
+        public final long tier2OverrunBytes;
+        private boolean settled;
+
+        BudgetReservation(long bytes, int chunks, Stage stage, boolean tier1, boolean tier2, long tier2OverrunBytes) {
+            this.bytes = bytes;
+            this.chunks = chunks;
+            this.stage = stage;
+            this.tier1 = tier1;
+            this.tier2 = tier2;
+            this.tier2OverrunBytes = tier2OverrunBytes;
+        }
+
+        public boolean isSettled() { return settled; }
     }
 
     private final long tickGlobalBudgetBytes;
@@ -37,6 +60,8 @@ public final class TickBudgetLedger {
     private boolean tier2Committed;
     private boolean oversizedCommitted;
 
+    private BudgetReservation activeReservation;
+
     public TickBudgetLedger(long tickGlobalBudgetBytes, int tickGlobalBudgetChunks, long debtRepaidThisTick) {
         if (tickGlobalBudgetBytes < 0 || tickGlobalBudgetChunks < 0 || debtRepaidThisTick < 0) {
             throw new IllegalArgumentException("Negative ledger initialization parameter");
@@ -53,12 +78,23 @@ public final class TickBudgetLedger {
         this.chunksLeft = this.initialAvailChunks;
     }
 
+    public boolean hasActiveReservation() {
+        return activeReservation != null;
+    }
+
     public boolean canDispatch(long bytes, int chunks) {
-        return bytes >= 0 && chunks >= 0 && bytesLeft >= bytes && chunksLeft >= chunks;
+        return activeReservation == null
+                && bytes >= 0 && chunks >= 0
+                && bytesLeft >= bytes && chunksLeft >= chunks;
+    }
+
+    public boolean canReserveTier1(long bytes) {
+        return !oversizedCommitted && canDispatch(bytes, 1);
     }
 
     public boolean canConsumeTier2(long packetBytes) {
-        return !tier2Committed
+        return activeReservation == null
+                && !tier2Committed
                 && !oversizedCommitted
                 && debtRepaidThisTick == 0
                 && bytesConsumed == 0
@@ -67,55 +103,85 @@ public final class TickBudgetLedger {
                 && packetBytes > tickGlobalBudgetBytes;
     }
 
-    public void consume(long bytes, int chunks, Stage stage) {
+    /** Phase 1 (RESERVED): Locks budget prior to sink.dispatch(). Reversible via releaseReservation(). */
+    public BudgetReservation reserveNormalOrTier1(long bytes, int chunks, Stage stage, boolean tier1) {
         if (stage == Stage.TIER2) {
-            throw new IllegalArgumentException("Use consumeTier2() for Tier-2 dispatches");
+            throw new IllegalArgumentException("Use reserveTier2() for Tier-2");
         }
-        if (!canDispatch(bytes, chunks)) {
-            throw new IllegalStateException(
-                    "Budget underflow: req=(" + bytes + "B, " + chunks + "c), left=("
-                            + bytesLeft + "B, " + chunksLeft + "c)");
+        if (tier1 ? !canReserveTier1(bytes) : !canDispatch(bytes, chunks)) {
+            throw new IllegalStateException("Cannot reserve budget: bytes=" + bytes + ", chunks=" + chunks
+                    + ", left=(" + bytesLeft + "," + chunksLeft + "), oversized=" + oversizedCommitted);
         }
         this.bytesLeft -= bytes;
         this.chunksLeft -= chunks;
-        this.bytesConsumed += bytes;
-        this.chunksConsumed += chunks;
-        switch (stage) {
-            case P0 -> { bytesP0 += bytes; chunksP0 += chunks; }
-            case P1 -> { bytesP1 += bytes; chunksP1 += chunks; }
-            case P2 -> { bytesP2 += bytes; chunksP2 += chunks; }
-            case WORK_CONSERVING -> { bytesWorkConserving += bytes; chunksWorkConserving += chunks; }
-            default -> throw new AssertionError("Unexpected stage: " + stage);
+        BudgetReservation res = new BudgetReservation(bytes, chunks, stage, tier1, false, 0L);
+        this.activeReservation = res;
+        return res;
+    }
+
+    /** Phase 1 (RESERVED): Locks Tier-2 tick exclusivity prior to sink.dispatch(). Reversible via releaseReservation(). */
+    public BudgetReservation reserveTier2(long packetBytes) {
+        if (!canConsumeTier2(packetBytes)) {
+            throw new IllegalStateException("Cannot reserve Tier-2 for packetBytes=" + packetBytes);
         }
+        long overrun = packetBytes - tickGlobalBudgetBytes;
+        this.bytesLeft = 0;
+        this.chunksLeft -= 1;
+        BudgetReservation res = new BudgetReservation(packetBytes, 1, Stage.TIER2, false, true, overrun);
+        this.activeReservation = res;
+        return res;
+    }
+
+    /** Phase 2a (RELEASE_RESERVATION): Restores locked budget when sync dispatch is rejected or throws. */
+    public void releaseReservation(BudgetReservation res) {
+        if (res == null || res.settled) {
+            return;
+        }
+        if (this.activeReservation != res) {
+            throw new IllegalStateException("Mismatched active reservation on release");
+        }
+        if (res.tier2) {
+            this.bytesLeft = this.initialAvailBytes;
+            this.chunksLeft += 1;
+        } else {
+            this.bytesLeft += res.bytes;
+            this.chunksLeft += res.chunks;
+        }
+        res.settled = true;
+        this.activeReservation = null;
     }
 
     /**
-     * Commits a single Tier-2 super-oversized packet (packetBytes > tickGlobalBudgetBytes).
-     * Requires zero prior debt repayment and zero prior consumption in this tick.
-     *
-     * @return overrun bytes to be added to globalByteDebt
+     * Phase 2b (COMMITTED): Infallible pure-memory finalization after CHANNEL_ACCEPTED.
+     * Cannot fail due to business validation because all checks completed before reserve().
      */
-    public long consumeTier2(long packetBytes) {
-        if (!canConsumeTier2(packetBytes)) {
-            throw new IllegalStateException("Tier-2 precondition violated for packetBytes=" + packetBytes);
+    public long finalizeReservation(BudgetReservation res) {
+        if (res == null || res.settled || this.activeReservation != res) {
+            throw new IllegalStateException("Invalid reservation on finalize");
         }
-        this.tier2OverrunBytes = packetBytes - tickGlobalBudgetBytes;
-        this.bytesLeft = 0;
-        this.chunksLeft -= 1;
-        this.bytesConsumed += packetBytes;
-        this.chunksConsumed += 1;
-        this.bytesTier2 += packetBytes;
-        this.chunksTier2 += 1;
-        this.tier2Committed = true;
-        this.oversizedCommitted = true;
-        return this.tier2OverrunBytes;
-    }
-
-    public void markTier1Committed() {
-        if (oversizedCommitted) {
-            throw new IllegalStateException("Oversized packet already committed in this tick");
+        this.bytesConsumed += res.bytes;
+        this.chunksConsumed += res.chunks;
+        if (res.tier2) {
+            this.bytesTier2 += res.bytes;
+            this.chunksTier2 += res.chunks;
+            this.tier2OverrunBytes = res.tier2OverrunBytes;
+            this.tier2Committed = true;
+            this.oversizedCommitted = true;
+        } else {
+            switch (res.stage) {
+                case P0 -> { bytesP0 += res.bytes; chunksP0 += res.chunks; }
+                case P1 -> { bytesP1 += res.bytes; chunksP1 += res.chunks; }
+                case P2 -> { bytesP2 += res.bytes; chunksP2 += res.chunks; }
+                case WORK_CONSERVING -> { bytesWorkConserving += res.bytes; chunksWorkConserving += res.chunks; }
+                default -> throw new AssertionError("Unexpected stage: " + res.stage);
+            }
+            if (res.tier1) {
+                this.oversizedCommitted = true;
+            }
         }
-        this.oversizedCommitted = true;
+        res.settled = true;
+        this.activeReservation = null;
+        return res.tier2OverrunBytes;
     }
 
     public long tickGlobalBudgetBytes() { return tickGlobalBudgetBytes; }

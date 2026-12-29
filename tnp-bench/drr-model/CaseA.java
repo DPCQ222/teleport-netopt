@@ -33,11 +33,9 @@ public final class CaseA {
         for (int t = 1; t <= 5; t++) {
             ReferenceScheduler.TickReport r = scheduler.drainTick(players, 1.0);
             ReferenceScheduler.printReport(r);
-            // Settle L3 ChannelFuture async success for this tick's committed tokens
-            for (long token : r.committedTokens) {
-                settleOwner(scheduler, players, token);
-            }
+            settleAllTokensSuccess(scheduler, r.committedTokens);
         }
+        scheduler.tracker().drainAsyncEvents(Integer.MAX_VALUE);
 
         System.out.printf("CASE A SUMMARY: cumSent=%d KiB <= cumBG(%d KiB) + D_T(%d KiB) = %d KiB | committedTokens=%d | inFlightAfterSettle=%d | ALL INVARIANTS I1-I10 PASS%n",
                 checker.cumulativeSentBytes() / 1024,
@@ -48,13 +46,14 @@ public final class CaseA {
                 scheduler.tracker().inFlightCount());
     }
 
-    static void settleOwner(ReferenceScheduler scheduler, List<ReferenceScheduler.PlayerState> players, long token) {
-        String owner = scheduler.tracker().ownerOf(token);
-        for (ReferenceScheduler.PlayerState p : players) {
-            if (p.name.equals(owner)) {
-                scheduler.tracker().onFutureSuccess(p, token);
-                return;
+    static void settleAllTokensSuccess(ReferenceScheduler scheduler, List<Long> tokens) {
+        AsyncDispatchTracker tracker = scheduler.tracker();
+        for (long tok : tokens) {
+            PlayerSessionKey owner = tracker.sessionOfInFlight(tok);
+            if (owner != null) {
+                tracker.postFutureSuccess(owner, tok);
             }
         }
+        tracker.drainAsyncEvents(Integer.MAX_VALUE);
     }
 }

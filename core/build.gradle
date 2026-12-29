@@ -1,0 +1,65 @@
+plugins {
+    id 'java-library'
+}
+
+group = 'com.teleportnetopt'
+version = '2.0.0-core-prototype-v2.2.3'
+
+// Strictly zero external dependencies: Core must compile & test offline on pure Java 17.
+dependencies {
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+    options.compilerArgs += ['-Xlint:all', '-Werror']
+}
+
+// Guardrail task: verify Core contains zero Minecraft, Forge, Netty, fastutil, Mixin, or Reflection dependencies.
+tasks.register('verifyZeroForbiddenDependencies') {
+    group = 'verification'
+    description = 'Fails the build if core/src/ references Minecraft, Forge, Netty, fastutil, Mixin, or java.lang.reflect.'
+    doLast {
+        def forbidden = [
+                'net.minecraft',
+                'net.minecraftforge',
+                'io.netty',
+                'it.unimi.dsi.fastutil',
+                'org.spongepowered',
+                'java.lang.reflect'
+        ]
+        def violations = []
+        fileTree('src').matching { include '**/*.java' }.each { File f ->
+            int lineNo = 0
+            f.eachLine('UTF-8') { line ->
+                lineNo++
+                // Strip single-line comments to avoid false positives in Javadoc explanations
+                def trimmed = line.trim()
+                if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) {
+                    return
+                }
+                forbidden.each { token ->
+                    if (trimmed.contains(token)) {
+                        violations.add("${f.name}:${lineNo}: forbidden reference '${token}' -> ${trimmed}")
+                    }
+                }
+            }
+        }
+        if (!violations.isEmpty()) {
+            throw new GradleException("Core isolation violated:\n" + violations.join('\n'))
+        }
+        logger.lifecycle('verifyZeroForbiddenDependencies: PASS (0 forbidden references across core/src/)')
+    }
+}
+
+tasks.register('coreTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs zero-dependency pure Java 17 Core unit tests.'
+    dependsOn tasks.named('testClasses'), tasks.named('verifyZeroForbiddenDependencies')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.teleportnetopt.core.CoreSelfTest'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyZeroForbiddenDependencies'), tasks.named('coreTest')
+}
