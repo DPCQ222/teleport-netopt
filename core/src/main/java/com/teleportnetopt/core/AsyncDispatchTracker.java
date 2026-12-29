@@ -72,10 +72,21 @@ public final class AsyncDispatchTracker {
 
     public record CompletedEntry(long dispatchToken, PlayerSessionKey sessionKey, TaskState terminalState) {}
 
+    public enum SnapshotConsistency {
+        /** Cross-thread monitoring view mixing last main-thread publication with live atomic/inbox gauges. */
+        WEAKLY_CONSISTENT,
+        /** Snapshot captured & published on the server main thread at an explicit state boundary. */
+        MAIN_THREAD_CONSISTENT
+    }
+
     /**
      * Immutable monitoring snapshot safe to read from ANY thread without touching internal maps or PlayerState.
+     * Note: All fields are primitives or enums (deeply immutable).
+     * See docs/design/METRICS-SNAPSHOT-SEMANTICS.md for exact consistency guarantees per SnapshotConsistency mode.
      */
     public record TrackerMetricsSnapshot(
+            SnapshotConsistency consistency,
+            long publishEpoch,
             boolean serverStopped,
             int queuedRecordCount,
             int inFlightCount,
@@ -104,8 +115,9 @@ public final class AsyncDispatchTracker {
     private final AtomicLong acceptedEventsBeforeStop = new AtomicLong();
     private final AtomicLong droppedEventsAfterStop = new AtomicLong();
 
-    // Test-only deterministic race-injection hook (null in normal production execution)
+    // Test-only deterministic race/fault-injection hooks (null in normal production execution)
     private volatile Runnable postGateBeforeOfferHook;
+    private Runnable midTransitionFaultHook;
 
     // Main-thread exclusively owned mutable state (zero lock contention on tick hot path)
     private final Map<PlayerSessionKey, FairChunkScheduler.PlayerState> activeSessions = new HashMap<>();
@@ -124,6 +136,7 @@ public final class AsyncDispatchTracker {
     private long disconnectRaceSettledCount;
     private long shutdownSettledCount;
     private long historyEvictedCount;
+    private long publishEpoch;
 
     // Cross-thread readable immutable telemetry snapshot published by main thread
     private volatile TrackerMetricsSnapshot publishedSnapshot;
@@ -153,6 +166,12 @@ public final class AsyncDispatchTracker {
     public void setPostGateBeforeOfferHookForTest(Runnable hook) {
         assertMainThread();
         this.postGateBeforeOfferHook = hook;
+    }
+
+    /** Test-only hook invoked mid-transition inside finalizeReservedToInFlight() to verify rollback safety. */
+    public void setMidTransitionFaultHookForTest(Runnable hook) {
+        assertMainThread();
+        this.midTransitionFaultHook = hook;
     }
 
     // ==================== Thread-Safe Producer Entrypoints (Lock-Free Hot Path) ====================
@@ -208,10 +227,21 @@ public final class AsyncDispatchTracker {
 
     // ==================== Thread-Safe Read-Only Monitoring APIs ====================
 
-    /** Safe to call from any thread: returns the latest immutable telemetry snapshot published by main thread. */
+    /**
+     * Cross-thread lock-free Weakly Consistent Snapshot (alias of snapshotWeaklyConsistent()).
+     * Combines the latest main-thread published counters with live atomic/inbox gauges; fields may
+     * come from slightly different observation instants and MUST NOT be treated as strictly atomic across fields.
+     */
     public TrackerMetricsSnapshot snapshotMetrics() {
+        return snapshotWeaklyConsistent();
+    }
+
+    /** Explicit Weakly Consistent Snapshot for cross-thread monitoring, status display, and telemetry polling. */
+    public TrackerMetricsSnapshot snapshotWeaklyConsistent() {
         TrackerMetricsSnapshot base = publishedSnapshot;
         return new TrackerMetricsSnapshot(
+                SnapshotConsistency.WEAKLY_CONSISTENT,
+                base.publishEpoch(),
                 isServerStopped(),
                 base.queuedRecordCount(),
                 base.inFlightCount(),
@@ -231,6 +261,15 @@ public final class AsyncDispatchTracker {
         );
     }
 
+    /**
+     * Lock-free cross-thread read of the last unmodified snapshot published by the server main thread.
+     * Main-thread-owned fields inside this record are mutually consistent as of publishEpoch, though
+     * potentially lagging behind the latest live producer activity.
+     */
+    public TrackerMetricsSnapshot lastPublishedMainThreadSnapshot() {
+        return publishedSnapshot;
+    }
+
     public boolean isServerStopped() { return (lifecycleState.get() & STOP_BIT) != 0L; }
     public int pendingInboxSize() { return eventInbox.size(); }
     public int historyCapacity() { return historyCapacity; }
@@ -239,13 +278,27 @@ public final class AsyncDispatchTracker {
 
     // ==================== Server Main Thread Exclusive Methods ====================
 
+    /**
+     * Captures and publishes a fresh Main-thread Consistent Snapshot at the current main-thread boundary.
+     * Enforces assertMainThread() so it can be used for tick-level diagnostics and internal invariants.
+     */
+    public TrackerMetricsSnapshot snapshotMainThreadConsistent() {
+        assertMainThread();
+        TrackerMetricsSnapshot snap = buildSnapshot();
+        this.publishedSnapshot = snap;
+        return snap;
+    }
+
     public void publishMetricsSnapshot() {
         assertMainThread();
         this.publishedSnapshot = buildSnapshot();
     }
 
     private TrackerMetricsSnapshot buildSnapshot() {
+        long epoch = ++publishEpoch;
         return new TrackerMetricsSnapshot(
+                SnapshotConsistency.MAIN_THREAD_CONSISTENT,
+                epoch,
                 isServerStopped(),
                 queuedRecords.size(),
                 inFlightRecords.size(),
@@ -347,45 +400,101 @@ public final class AsyncDispatchTracker {
         rec.state = TaskState.QUEUED;
     }
 
+    /**
+     * P1 (v2.2.5) Exception-safe transition RESERVED -> IN_FLIGHT:
+     * Validates ALL preconditions (non-null player/session, token exists, state == RESERVED,
+     * sessionKey match, not already IN_FLIGHT) BEFORE mutating any state or removing from queuedRecords.
+     * Provides strong commit-or-rollback consistency if an unexpected runtime fault occurs mid-transition.
+     */
     public void finalizeReservedToInFlight(FairChunkScheduler.PlayerState player, long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
-        if (rec == null || rec.state != TaskState.RESERVED || !rec.sessionKey.equals(player.sessionKey)) {
-            throw new IllegalStateException("Token not RESERVED for commit: " + dispatchToken);
+        if (player == null || player.sessionKey == null) {
+            throw new IllegalArgumentException("player and player.sessionKey must not be null");
         }
-        rec.state = TaskState.IN_FLIGHT;
-        inFlightRecords.put(dispatchToken, rec);
-        inFlightBytesBySession.merge(rec.sessionKey, rec.estimatedPayloadBytes, Long::sum);
-        player.inFlightChunkBytes += rec.estimatedPayloadBytes;
-        totalCommittedInFlight++;
+        TokenRecord rec = queuedRecords.get(dispatchToken);
+        if (rec == null) {
+            throw new IllegalStateException("Token not present in queuedRecords: " + dispatchToken);
+        }
+        if (rec.state != TaskState.RESERVED) {
+            throw new IllegalStateException("Token not RESERVED for commit: token=" + dispatchToken
+                    + ", state=" + rec.state);
+        }
+        if (!rec.sessionKey.equals(player.sessionKey)) {
+            throw new IllegalStateException("Session mismatch on finalize: token=" + dispatchToken
+                    + ", expected=" + rec.sessionKey + ", actual=" + player.sessionKey);
+        }
+        if (inFlightRecords.containsKey(dispatchToken)) {
+            throw new IllegalStateException("Duplicate IN_FLIGHT token=" + dispatchToken);
+        }
+
+        TaskState prevState = rec.state;
+        long prevPlayerInFlight = player.inFlightChunkBytes;
+        long prevSessionInFlight = inFlightBytesBySession.getOrDefault(rec.sessionKey, 0L);
+        long prevCommitted = totalCommittedInFlight;
+        try {
+            rec.state = TaskState.IN_FLIGHT;
+            inFlightRecords.put(dispatchToken, rec);
+            inFlightBytesBySession.put(rec.sessionKey, prevSessionInFlight + rec.estimatedPayloadBytes);
+            player.inFlightChunkBytes = prevPlayerInFlight + rec.estimatedPayloadBytes;
+            totalCommittedInFlight = prevCommitted + 1L;
+            if (midTransitionFaultHook != null) {
+                midTransitionFaultHook.run();
+            }
+            queuedRecords.remove(dispatchToken);
+        } catch (RuntimeException | Error ex) {
+            rec.state = prevState;
+            inFlightRecords.remove(dispatchToken);
+            if (prevSessionInFlight == 0L) {
+                inFlightBytesBySession.remove(rec.sessionKey);
+            } else {
+                inFlightBytesBySession.put(rec.sessionKey, prevSessionInFlight);
+            }
+            player.inFlightChunkBytes = prevPlayerInFlight;
+            totalCommittedInFlight = prevCommitted;
+            queuedRecords.put(dispatchToken, rec);
+            throw ex;
+        }
     }
 
     public void settleReservedOnPostAcceptFault(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
-        if (rec != null) recordTerminal(rec, TaskState.SETTLED_ON_POST_ACCEPT_FAULT);
+        TokenRecord rec = queuedRecords.get(dispatchToken);
+        if (rec == null) return;
+        if (rec.state != TaskState.RESERVED && rec.state != TaskState.QUEUED) {
+            throw new IllegalStateException("Cannot settle non-queued/reserved token=" + dispatchToken
+                    + ", state=" + rec.state);
+        }
+        queuedRecords.remove(dispatchToken);
+        recordTerminal(rec, TaskState.SETTLED_ON_POST_ACCEPT_FAULT);
     }
 
     public void markCancelledForget(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
-        if (rec == null || rec.state != TaskState.QUEUED) throw new IllegalStateException("Not QUEUED");
+        TokenRecord rec = queuedRecords.get(dispatchToken);
+        if (rec == null || rec.state != TaskState.QUEUED) {
+            throw new IllegalStateException("Cannot cancel non-QUEUED token=" + dispatchToken);
+        }
+        queuedRecords.remove(dispatchToken);
         recordTerminal(rec, TaskState.CANCELLED_FORGET);
     }
 
     public void markDroppedQueue(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
+        TokenRecord rec = queuedRecords.get(dispatchToken);
         if (rec == null || (rec.state != TaskState.QUEUED && rec.state != TaskState.RESERVED)) {
             throw new IllegalStateException("Cannot drop token=" + dispatchToken);
         }
+        queuedRecords.remove(dispatchToken);
         recordTerminal(rec, TaskState.DROPPED_QUEUE);
     }
 
     public void markSkippedStale(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
-        if (rec == null || rec.state != TaskState.QUEUED) throw new IllegalStateException("Not QUEUED");
+        TokenRecord rec = queuedRecords.get(dispatchToken);
+        if (rec == null || rec.state != TaskState.QUEUED) {
+            throw new IllegalStateException("Cannot skip non-QUEUED token=" + dispatchToken);
+        }
+        queuedRecords.remove(dispatchToken);
         recordTerminal(rec, TaskState.SKIPPED_STALE);
     }
 

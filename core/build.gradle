@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'com.teleportnetopt'
-version = '2.0.0-core-prototype-v2.2.4'
+version = '2.0.0-core-prototype-v2.2.5'
 
 // Strictly zero external dependencies: Core must compile & test offline on pure Java 17.
 dependencies {

@@ -212,8 +212,21 @@ public final class FairChunkScheduler {
         return tracker.onServerStop();
     }
 
+    /** High-throughput production tick entrypoint (skips diagnostic CoreTickSnapshot allocation). */
+    public List<Long> drainTickNoSnapshot(List<PlayerState> allPlayers, double cpuScaleRaw) {
+        List<Long> committed = new ArrayList<>();
+        drainTickCore(allPlayers, cpuScaleRaw, List.of(), false, committed);
+        return committed;
+    }
+
     public CoreTickSnapshot.TickSnapshot drainTick(List<PlayerState> allPlayers, double cpuScaleRaw,
                                                    List<String> tickInputEvents) {
+        return drainTickCore(allPlayers, cpuScaleRaw, tickInputEvents, true, new ArrayList<>());
+    }
+
+    private CoreTickSnapshot.TickSnapshot drainTickCore(List<PlayerState> allPlayers, double cpuScaleRaw,
+                                                        List<String> tickInputEvents, boolean captureSnapshot,
+                                                        List<Long> committedTokens) {
         tickNumber++;
         tracker.drainAsyncEvents(Integer.MAX_VALUE);
 
@@ -229,8 +242,7 @@ public final class FairChunkScheduler {
         globalByteDebt -= debtRepaid;
         TickBudgetLedger ledger = new TickBudgetLedger(bg, gc, debtRepaid);
 
-        List<Long> committedTokens = new ArrayList<>();
-        Map<PlayerSessionKey, List<Long>> perPlayerCommitted = new HashMap<>();
+        Map<PlayerSessionKey, List<Long>> perPlayerCommitted = captureSnapshot ? new HashMap<>() : null;
 
         Map<PlayerSessionKey, PlayerState> presentByKey = new HashMap<>(allPlayers.size() * 2);
         for (PlayerState p : allPlayers) {
@@ -351,6 +363,10 @@ public final class FairChunkScheduler {
             }
         }
         tracker.publishMetricsSnapshot();
+
+        if (!captureSnapshot) {
+            return null;
+        }
 
         Map<PlayerSessionKey, CoreTickSnapshot.PlayerSnapshot> snaps = new LinkedHashMap<>();
         for (PlayerState p : allPlayers) {
@@ -535,7 +551,9 @@ public final class FairChunkScheduler {
             p.totalSentBytes += res.estimatedPayloadBytes();
             p.totalSentChunks += 1;
             committedTokens.add(res.dispatchToken());
-            perPlayerCommitted.computeIfAbsent(p.sessionKey, k -> new ArrayList<>()).add(res.dispatchToken());
+            if (perPlayerCommitted != null) {
+                perPlayerCommitted.computeIfAbsent(p.sessionKey, k -> new ArrayList<>()).add(res.dispatchToken());
+            }
         } catch (Throwable unrecoverable) {
             PlayerChunkQueue.ChunkTask tail = p.queue.peekBest();
             if (tail != null && tail.dispatchToken == res.dispatchToken()) {

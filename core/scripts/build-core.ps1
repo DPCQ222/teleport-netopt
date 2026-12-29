@@ -23,7 +23,7 @@ $repoDir = Split-Path -Parent $coreDir
 $mainClasses = Join-Path $coreDir "build\classes\java\main"
 $testClasses = Join-Path $coreDir "build\classes\java\test"
 $libsDir     = Join-Path $coreDir "build\libs"
-$coreJar     = Join-Path $libsDir "teleport-netopt-core-2.0.0-core-prototype-v2.2.4.jar"
+$coreJar     = Join-Path $libsDir "teleport-netopt-core-2.0.0-core-prototype-v2.2.5.jar"
 
 Write-Host "=== Teleport NetOpt Core Standalone Java 17 Build ==="
 Write-Host "Core Dir : $coreDir"

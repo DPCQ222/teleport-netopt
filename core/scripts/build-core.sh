@@ -8,7 +8,7 @@ REPO_DIR="$(cd "${CORE_DIR}/.." && pwd)"
 MAIN_CLASSES="${CORE_DIR}/build/classes/java/main"
 TEST_CLASSES="${CORE_DIR}/build/classes/java/test"
 LIBS_DIR="${CORE_DIR}/build/libs"
-CORE_JAR="${LIBS_DIR}/teleport-netopt-core-2.0.0-core-prototype-v2.2.4.jar"
+CORE_JAR="${LIBS_DIR}/teleport-netopt-core-2.0.0-core-prototype-v2.2.5.jar"
 
 echo "=== Teleport NetOpt Core Standalone Java 17 Build ==="
 java -version

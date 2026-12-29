@@ -75,7 +75,14 @@ public final class AsyncDispatchTracker {
             TaskState terminalState
     ) {}
 
+    public enum SnapshotConsistency {
+        WEAKLY_CONSISTENT,
+        MAIN_THREAD_CONSISTENT
+    }
+
     public record TrackerMetricsSnapshot(
+            SnapshotConsistency consistency,
+            long publishEpoch,
             boolean serverStopped,
             int queuedRecordCount,
             int inFlightCount,
@@ -105,8 +112,9 @@ public final class AsyncDispatchTracker {
     private final AtomicLong acceptedEventsBeforeStop = new AtomicLong();
     private final AtomicLong droppedEventsAfterStop = new AtomicLong();
 
-    // Test-only deterministic race-injection hook (null in normal execution)
+    // Test-only deterministic race/fault-injection hooks (null in normal execution)
     private volatile Runnable postGateBeforeOfferHook;
+    private Runnable midTransitionFaultHook;
 
     // Main-thread exclusively owned mutable state
     private final Map<PlayerSessionKey, ReferenceScheduler.PlayerState> activeSessions = new HashMap<>();
@@ -126,6 +134,7 @@ public final class AsyncDispatchTracker {
     private long shutdownSettledCount;
     private long forgetWhileInFlightCount;
     private long historyEvictedCount;
+    private long publishEpoch;
 
     private volatile TrackerMetricsSnapshot publishedSnapshot;
 
@@ -155,6 +164,11 @@ public final class AsyncDispatchTracker {
     public void setPostGateBeforeOfferHookForTest(Runnable hook) {
         assertMainThread();
         this.postGateBeforeOfferHook = hook;
+    }
+
+    public void setMidTransitionFaultHookForTest(Runnable hook) {
+        assertMainThread();
+        this.midTransitionFaultHook = hook;
     }
 
     // ==================== Cross-Thread Producer Entrypoints (Lock-Free Hot Path) ====================
@@ -199,8 +213,14 @@ public final class AsyncDispatchTracker {
     // ==================== Thread-Safe Read-Only Monitoring APIs ====================
 
     public TrackerMetricsSnapshot snapshotMetrics() {
+        return snapshotWeaklyConsistent();
+    }
+
+    public TrackerMetricsSnapshot snapshotWeaklyConsistent() {
         TrackerMetricsSnapshot base = publishedSnapshot;
         return new TrackerMetricsSnapshot(
+                SnapshotConsistency.WEAKLY_CONSISTENT,
+                base.publishEpoch(),
                 isServerStopped(),
                 base.queuedRecordCount(),
                 base.inFlightCount(),
@@ -221,6 +241,10 @@ public final class AsyncDispatchTracker {
         );
     }
 
+    public TrackerMetricsSnapshot lastPublishedMainThreadSnapshot() {
+        return publishedSnapshot;
+    }
+
     public boolean isServerStopped() { return (lifecycleState.get() & STOP_BIT) != 0L; }
     public int pendingInboxSize() { return eventInbox.size(); }
     public int historyCapacity() { return historyCapacity; }
@@ -229,13 +253,23 @@ public final class AsyncDispatchTracker {
 
     // ==================== Server Main Thread Exclusive Methods ====================
 
+    public TrackerMetricsSnapshot snapshotMainThreadConsistent() {
+        assertMainThread();
+        TrackerMetricsSnapshot snap = buildSnapshot();
+        this.publishedSnapshot = snap;
+        return snap;
+    }
+
     public void publishMetricsSnapshot() {
         assertMainThread();
         this.publishedSnapshot = buildSnapshot();
     }
 
     private TrackerMetricsSnapshot buildSnapshot() {
+        long epoch = ++publishEpoch;
         return new TrackerMetricsSnapshot(
+                SnapshotConsistency.MAIN_THREAD_CONSISTENT,
+                epoch,
                 isServerStopped(),
                 queuedRecords.size(),
                 inFlightRecords.size(),
@@ -352,49 +386,91 @@ public final class AsyncDispatchTracker {
 
     public void finalizeReservedToInFlight(ReferenceScheduler.PlayerState player, long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
-        if (rec == null || rec.state != TaskState.RESERVED || !rec.sessionKey.equals(player.sessionKey)) {
-            throw new IllegalStateException("I10b violation: token=" + dispatchToken + " not RESERVED for commit");
+        if (player == null || player.sessionKey == null) {
+            throw new IllegalArgumentException("player and player.sessionKey must not be null");
         }
-        rec.state = TaskState.IN_FLIGHT;
-        inFlightRecords.put(dispatchToken, rec);
-        inFlightBytesBySession.merge(rec.sessionKey, rec.estimatedPayloadBytes, Long::sum);
-        player.inFlightChunkBytes += rec.estimatedPayloadBytes;
-        totalCommittedInFlight++;
+        TokenRecord rec = queuedRecords.get(dispatchToken);
+        if (rec == null) {
+            throw new IllegalStateException("I10b violation: token=" + dispatchToken + " not present in queuedRecords");
+        }
+        if (rec.state != TaskState.RESERVED) {
+            throw new IllegalStateException("I10b violation: token=" + dispatchToken
+                    + " not RESERVED for commit (state=" + rec.state + ")");
+        }
+        if (!rec.sessionKey.equals(player.sessionKey)) {
+            throw new IllegalStateException("I10b violation: session mismatch for token=" + dispatchToken);
+        }
+        if (inFlightRecords.containsKey(dispatchToken)) {
+            throw new IllegalStateException("I10b violation: duplicate IN_FLIGHT token=" + dispatchToken);
+        }
+
+        TaskState prevState = rec.state;
+        long prevPlayerInFlight = player.inFlightChunkBytes;
+        long prevSessionInFlight = inFlightBytesBySession.getOrDefault(rec.sessionKey, 0L);
+        long prevCommitted = totalCommittedInFlight;
+        try {
+            rec.state = TaskState.IN_FLIGHT;
+            inFlightRecords.put(dispatchToken, rec);
+            inFlightBytesBySession.put(rec.sessionKey, prevSessionInFlight + rec.estimatedPayloadBytes);
+            player.inFlightChunkBytes = prevPlayerInFlight + rec.estimatedPayloadBytes;
+            totalCommittedInFlight = prevCommitted + 1L;
+            if (midTransitionFaultHook != null) {
+                midTransitionFaultHook.run();
+            }
+            queuedRecords.remove(dispatchToken);
+        } catch (RuntimeException | Error ex) {
+            rec.state = prevState;
+            inFlightRecords.remove(dispatchToken);
+            if (prevSessionInFlight == 0L) {
+                inFlightBytesBySession.remove(rec.sessionKey);
+            } else {
+                inFlightBytesBySession.put(rec.sessionKey, prevSessionInFlight);
+            }
+            player.inFlightChunkBytes = prevPlayerInFlight;
+            totalCommittedInFlight = prevCommitted;
+            queuedRecords.put(dispatchToken, rec);
+            throw ex;
+        }
     }
 
     public void settleReservedOnPostAcceptFault(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
-        if (rec != null) {
-            recordTerminal(rec, TaskState.SETTLED_ON_POST_ACCEPT_FAULT);
+        TokenRecord rec = queuedRecords.get(dispatchToken);
+        if (rec == null) return;
+        if (rec.state != TaskState.RESERVED && rec.state != TaskState.QUEUED) {
+            throw new IllegalStateException("Cannot settle non-queued/reserved token=" + dispatchToken);
         }
+        queuedRecords.remove(dispatchToken);
+        recordTerminal(rec, TaskState.SETTLED_ON_POST_ACCEPT_FAULT);
     }
 
     public void markCancelledForget(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
+        TokenRecord rec = queuedRecords.get(dispatchToken);
         if (rec == null || rec.state != TaskState.QUEUED) {
             throw new IllegalStateException("I10b violation: cannot cancel non-QUEUED token=" + dispatchToken);
         }
+        queuedRecords.remove(dispatchToken);
         recordTerminal(rec, TaskState.CANCELLED_FORGET);
     }
 
     public void markDroppedQueue(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
+        TokenRecord rec = queuedRecords.get(dispatchToken);
         if (rec == null || (rec.state != TaskState.QUEUED && rec.state != TaskState.RESERVED)) {
             throw new IllegalStateException("I10b violation: cannot drop token=" + dispatchToken);
         }
+        queuedRecords.remove(dispatchToken);
         recordTerminal(rec, TaskState.DROPPED_QUEUE);
     }
 
     public void markSkippedStale(long dispatchToken) {
         assertMainThread();
-        TokenRecord rec = queuedRecords.remove(dispatchToken);
+        TokenRecord rec = queuedRecords.get(dispatchToken);
         if (rec == null || rec.state != TaskState.QUEUED) {
             throw new IllegalStateException("I10b violation: cannot skip non-QUEUED token=" + dispatchToken);
         }
+        queuedRecords.remove(dispatchToken);
         recordTerminal(rec, TaskState.SKIPPED_STALE);
     }
 

@@ -20,6 +20,8 @@ public final class CoreSelfTest {
         testTier1AndTier2DebtAccounting();
         System.out.println("CORE SELF-TEST: ALL " + passed + " TESTS PASSED.");
         CoreShutdownAndBoundaryTest.runAll();
+        CoreTransactionSafetyTest.runAll();
+        CoreMetricsSnapshotTest.runAll();
     }
 
     private static void require(boolean cond, String msg) {
