@@ -1,0 +1,34 @@
+# Gradle & Build
+.gradle/
+build/
+out/
+run/
+*.class
+*.log
+*.tmp
+*.bak
+
+# Keep Gradle wrapper JAR
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# Archives & dumps
+*.zip
+*.tar.gz
+
+# IDE
+.idea/
+*.iml
+.eclipse/
+.settings/
+.project
+.classpath
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node (for benchmark scripts)
+node_modules/
